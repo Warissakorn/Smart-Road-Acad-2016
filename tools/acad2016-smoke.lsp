@@ -210,6 +210,8 @@
      (srsmoke:check "platform" (srsmoke:count "SR-PLATFORM") 1)
      (srsmoke:check "turn lane" (srsmoke:count "SR-TURN-LANE") 2)
      (srsmoke:junction-short-arms (sr:unit-scale))
+     (srsmoke:junction-finish-check (at 14) east (sr:unit-scale))
+     (srsmoke:junction-connections (sr:unit-scale))
      ;; Cross: 4 corners x (2 edges + 1 arc) = 12. Tee: 2 corners x 3 + far edge = 7.
      (srsmoke:check "cross and tee" (srsmoke:count "SR-JUNCTION") 19)
      ;; Island circle + 4 x (arc + 2 approach edges).
@@ -231,6 +233,37 @@
          (> (distance (caadr rounded) (cadadr rounded)) (sr:tol 1e-6))) T)
   (srsmoke:check "short square corner has distinct vertices"
     (= (length (droad:dedupe-pts (car square) (sr:tol 1e-6))) 3) T)
+)
+
+(defun srsmoke:junction-finish-check (origin direction scale / plan hatch poly data record hatch-list marks)
+  (setq plan (srj:roundabout-finish origin direction (* 16.0 scale) (* 6.0 scale)
+               (* 7.0 scale) (* 12.0 scale) (* 0.12 scale)))
+  (if plan (srj:finish-write plan (* 0.12 scale)))
+  (setq hatch-list (ssget "_X" '((0 . "HATCH") (8 . "SR-FILL-ASPHALT") (410 . "Model")))
+        marks (ssget "_X" '((0 . "LWPOLYLINE") (8 . "SR-JUNCTION-MARK") (410 . "Model"))))
+  (if (srsmoke:check "standalone roundabout creates its pavement" (if hatch-list (sslength hatch-list) 0) 1)
+    (progn
+      (setq hatch (ssname hatch-list 0) data (entget hatch))
+      (srsmoke:check "roundabout hatch has an island hole" (cdr (assoc 91 data)) 2)
+      (srsmoke:check "standalone hatch is normal island style" (cdr (assoc 75 data)) 0)))
+  (if (srsmoke:check "four open stripes and one island stripe" (if marks (sslength marks) 0) 5)
+    (progn
+      (setq record 0 poly 0)
+      (repeat (sslength marks)
+        (setq data (entget (ssname marks record)) record (1+ record))
+        (if (/= 0 (logand 1 (cdr (assoc 70 data)))) (setq poly (1+ poly))))
+      (srsmoke:check "only the island marking is closed" poly 1)))
+)
+
+(defun srsmoke:junction-connections (scale / first second corner)
+  (setq first (mapcar '(lambda (point) (srj:scaled point scale))
+                '((0.0 0.0 0.0) (10.0 0.0 0.0) (10.0 10.0 0.0) (5.0 10.0 0.0) (5.0 -2.0 0.0)))
+        second (mapcar '(lambda (point) (srj:scaled point scale)) '((5.0 -2.0 0.0) (10.0 -2.0 0.0)))
+        corner (car second))
+  (srsmoke:check "connection rejects a boundary crossing its own retained edge"
+    (srj:connection-valid-p first second nil corner) nil)
+  (srsmoke:check "connection accepts the intended square corner"
+    (srj:connection-valid-p (cdddr first) second nil corner) T)
 )
 
 ;;; SRSMOKESTYLE checks the actual entities drawn for dashed road markings.
