@@ -209,6 +209,7 @@
      (srsmoke:check "stop box and pole" (srsmoke:count "SR-STOP") 2)
      (srsmoke:check "platform" (srsmoke:count "SR-PLATFORM") 1)
      (srsmoke:check "turn lane" (srsmoke:count "SR-TURN-LANE") 2)
+     (srsmoke:junction-short-arms (sr:unit-scale))
      ;; Cross: 4 corners x (2 edges + 1 arc) = 12. Tee: 2 corners x 3 + far edge = 7.
      (srsmoke:check "cross and tee" (srsmoke:count "SR-JUNCTION") 19)
      ;; Island circle + 4 x (arc + 2 approach edges).
@@ -216,6 +217,20 @@
      (vl-cmdf "_.ZOOM" "_Extents")
      (princ (strcat "\nSRSMOKEPLAN: " (itoa srsmoke:passed) " passed, " (itoa srsmoke:failed) " failed."))))
   (princ)
+)
+
+(defun srsmoke:junction-short-arms (scale / half reach east north rounded square)
+  (setq half (* 3.5 scale) reach (* 12.0 scale)
+        east (list 0.0 '(1.0 0.0 0.0) half half reach scale)
+        north (list (/ pi 2.0) '(0.0 1.0 0.0) half half reach scale)
+        rounded (srj:arm-corner '(0.0 0.0 0.0) east north (* 2.0 scale))
+        square (srj:arm-corner '(0.0 0.0 0.0) east north 0.0))
+  (srsmoke:check "short picks leave two nonzero tangent segments"
+    (and (cdar rounded) (cdadr rounded)
+         (> (distance (caar rounded) (cadar rounded)) (sr:tol 1e-6))
+         (> (distance (caadr rounded) (cadadr rounded)) (sr:tol 1e-6))) T)
+  (srsmoke:check "short square corner has distinct vertices"
+    (= (length (droad:dedupe-pts (car square) (sr:tol 1e-6))) 3) T)
 )
 
 ;;; SRSMOKESTYLE checks the actual entities drawn for dashed road markings.
@@ -370,5 +385,123 @@
          (srsmoke:check "saved road profile" (sr:model axis) (list profile nil))
          (srsmoke:check "drawn road owns a center marking" (length (srsmoke:dashed-markings owner "SR-MARK-YELLOW")) 1)))
      (princ (strcat "\nSRSMOKEDRAW: " (itoa srsmoke:passed) " passed, " (itoa srsmoke:failed) " failed."))))
+  (princ)
+)
+
+;;; SRSMOKERAMP tests one lane, a painted gore and the outside stripe opening.
+(defun srsmoke:ramp-stripes (axis / entity results)
+  (foreach entity (sr:style-owned (cdr (assoc 5 (entget axis))))
+    (if (equal "SR-MARK-WHITE" (cdr (assoc 8 (entget entity))))
+      (setq results (cons entity results))))
+  results
+)
+
+(defun srsmoke:ramp-stripe-ranges (axis / item data values ranges)
+  (foreach item (srsmoke:ramp-stripes axis)
+    (setq data (cdadr (assoc -3 (entget item '("SR-ROAD-STYLE"))))
+          values (sr:extent data)
+          ranges (cons (list (car values) (cadr values)) ranges)))
+  (vl-sort ranges '(lambda (a b) (if (= (car a) (car b)) (< (cadr a) (cadr b)) (< (car a) (car b)))))
+)
+
+(defun srsmoke:restored-trim-range (axis scale / tag data first last restored expected)
+  (setq tag (list (cons 1005 (cdr (assoc 5 (entget axis)))) '(1040 . 0.0) (cons 1040 (* 100.0 scale)))
+        data (list '(0 . "LWPOLYLINE")
+               (list -3 (list "SR-JUNCTION-EDIT" '(1070 . 2)
+                          (cons 1040 (* 70.0 scale)) (cons 1040 (* 100.0 scale)))))
+        first (list 0.0 (* 3.5 scale) 0.0)
+        last (list (* 70.0 scale) (* 3.5 scale) 0.0)
+        restored (list (* 90.0 scale) (* 3.5 scale) 0.0)
+        expected (list (list (* 90.0 scale) (* 100.0 scale))))
+  (srsmoke:check "re-extending the edge restores paint from station 70 to 90"
+    (srj:edge-trim-ranges (list nil data (list first last) nil tag) (list first restored)) expected)
+  (srsmoke:check "reverse edge restores the same interval"
+    (srj:edge-trim-ranges (list nil data (list last first) nil tag) (list restored first)) expected)
+)
+
+(defun srsmoke:taper-entity (axis stations / record)
+  (setq record (vl-some '(lambda (item) (if (srj:ramp-taper-mark-p (car item) axis stations) item))
+                 (srj:ramp-records)))
+  (car record)
+)
+
+(defun c:SRSMOKERAMP (/ scale main ramp owner pair profile lane direction plan merge width dims
+                        tag old count stripe ramp-anchor expected-ranges old-taper new-taper stations
+                        srsmoke:passed srsmoke:failed)
+  (cond
+    ((or (/= "Model" (getvar "CTAB")) (ssget "_X" '((410 . "Model"))))
+     (princ "\nRun in the Model tab of a new blank test drawing."))
+    ((not (and (sr:modelspace-p) (= 0 (logand 10 (getvar "UNDOCTL")))))
+     (princ "\nEnable UNDO (All) and close any open undo group before testing."))
+    (T
+     (if (null (sr:read-drawing-units)) (sr:write-drawing-units "m" "m"))
+     (setvar "FILLMODE" 1)
+     (setq srsmoke:passed 0 srsmoke:failed 0
+           scale (sr:unit-scale)
+           main (srsmoke:line 0.0 0.0 200.0 0.0 scale "SR-TEST-MAIN")
+           ramp (srsmoke:line 80.0 3.5 120.0 13.5 scale "SR-TEST-RAMP")
+           owner (cdr (assoc 5 (entget main)))
+           pair (list owner (cdr (assoc 5 (entget ramp))))
+           lane (list (list "Lane" (* 3.5 scale)))
+           profile (list lane lane)
+           dims '(0.12 3.0 6.0 0.12)
+           width (* (car dims) scale)
+           direction (droad:unit-vec '(4.0 1.0 0.0))
+           plan (srj:ramp-layout '(0.0 0.0 0.0) '(1.0 0.0 0.0) (* 200.0 scale) profile
+                  (* 35.0 scale) (list (* 80.0 scale) (* 3.5 scale) 0.0)
+                  direction (list (* 3.5 scale) 0.0) (* 30.0 scale) (* 0.05 scale))
+           merge (srj:ramp-layout '(0.0 0.0 0.0) '(1.0 0.0 0.0) (* 200.0 scale) profile
+                   (* 125.0 scale) (list (* 80.0 scale) (* 3.5 scale) 0.0)
+                   (droad:unit-vec '(-4.0 1.0 0.0)) (list 0.0 (* 3.5 scale)) (* 30.0 scale) (* 0.05 scale)))
+     (srsmoke:check "exit taper and gore" (not (null plan)) T)
+     (srsmoke:check "reverse taper for merge" (not (null merge)) T)
+     (srsmoke:restored-trim-range main scale)
+     (if (and plan (sr:quick-build (list main) profile "NoCenter" dims)
+                   (sr:quick-build (list ramp) (list lane nil) "NoCenter" dims))
+       (progn
+         (setq plan (srj:ramp-markings plan width width (* 4.0 scale))
+               stripe (cadr (assoc 'markings plan))
+               ramp-anchor (mapcar '- (caddr (assoc 'edge plan))
+                             (srj:scaled (cdr (assoc 'ramp-outward plan)) (* 0.5 width)))
+               expected-ranges (list (list 0.0 (* 35.0 scale)) (list 0.0 (* 200.0 scale))
+                                     (list (* 80.0 scale) (* 200.0 scale)))
+               tag (srj:ramp-tag "Diverge" main ramp (cdr (assoc 'side plan)) (cdr (assoc 'stations plan))))
+         (srsmoke:check "taper stripe joins the main edge stripe"
+           (car stripe) (list (* 35.0 scale) (- (* 3.5 scale) (* 0.5 width)) 0.0))
+         (srsmoke:check "taper stripe reaches the ramp edge stripe"
+           (and (last stripe)
+                (equal 0.0 (/ (srj:cross (mapcar '- (last stripe) ramp-anchor) direction) scale) 1e-9)
+                (>= (srj:dot (mapcar '- (last stripe) ramp-anchor) direction) (- (sr:tol 1e-8)))) T)
+         (if (srsmoke:check "build ramp overlay" (srj:ramp-commit pair nil plan width tag) T)
+           (progn
+             (setq old (srj:ramp-records) count (length old))
+             (srsmoke:check "two owned hatch faces"
+               (length (vl-remove-if-not '(lambda (item) (equal "HATCH" (cdr (assoc 0 (entget (car item)))))) old)) 2)
+             (srsmoke:check "outside stripe stops and resumes at expected stations"
+               (srsmoke:ramp-stripe-ranges main) expected-ranges)
+             (sr:style-change main (list profile nil) "NoCenter" dims)
+             (srsmoke:check "SRSTYLE retains the stripe opening"
+               (srsmoke:ramp-stripe-ranges main) expected-ranges)
+             (srsmoke:check "unchanged corridor Rebuild" (sr:build main (list profile nil)) T)
+             (srsmoke:check "Rebuild retains one layout" (length (srj:ramp-records)) count)
+             (srsmoke:check "reapplying replaces overlay" (srj:ramp-commit pair old plan width tag) T)
+             (srsmoke:check "reapply retains entity count" (length (srj:ramp-records)) count)
+             (srsmoke:check "old ramp entities erased" (vl-some 'entget (mapcar 'car old)) nil)
+             (setq stations (cdr (assoc 'stations plan))
+                   old-taper (srsmoke:taper-entity main stations))
+             (sr:style-change main (list profile nil) "NoCenter" (cons 0.25 (cdr dims)))
+             (setq new-taper (srsmoke:taper-entity main stations))
+             (if (srsmoke:check "changing stripe width replaces the linked taper"
+                   (and old-taper new-taper (not (eq old-taper new-taper)) (null (entget old-taper))) T)
+               (progn
+                 (srsmoke:check "new taper fits the narrower ramp stripe"
+                   (cdr (assoc 43 (entget new-taper))) width)
+                 (srsmoke:check "taper joins the resized main stripe"
+                   (/ (cadr (vlax-curve-getStartPoint new-taper)) scale) 3.375)))
+             (srsmoke:check "width change does not duplicate the junction" (length (srj:ramp-records)) count)
+             (srsmoke:check "remove ramp layout" (srj:ramp-commit pair (srj:ramp-records) nil nil nil) T)
+             (srsmoke:check "both original outside stripes restored" (length (srsmoke:ramp-stripes main)) 2))))
+       (srsmoke:check "prepare ramp fixture" nil T))
+     (princ (strcat "\nSRSMOKERAMP: " (itoa srsmoke:passed) " passed, " (itoa srsmoke:failed) " failed."))))
   (princ)
 )
