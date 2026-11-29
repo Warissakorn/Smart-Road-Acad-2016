@@ -556,6 +556,11 @@
   (if undo-open (vla-EndUndoMark doc))
 )
 
+(defun sr:junction-layout-p (data / layer)
+  (if (setq layer (cdr (assoc 8 data)))
+    (member (strcase layer) '("SR-JUNCTION" "SR-ROUNDABOUT" "SR-TURN-LANE" "SR-JUNCTION-MARK")))
+)
+
 (defun droad:run (draw prompt-settings / *error* doc spc vars undo-open ss before en index processed skipped)
   (defun *error* (msg)
     (droad:restore doc vars undo-open)
@@ -608,7 +613,8 @@
          (setq index 0)
          (repeat (sslength ss)
            (setq en (ssname ss index) index (1+ index))
-           (if (and (not (assoc -3 (entget en '("SR-CORRIDOR" "SR-CORRIDOR-EDGE" "SR-ROAD-STYLE" "SR-TRANSIT-ANCHOR"))))
+           (if (and (not (assoc -3 (entget en '("SR-CORRIDOR" "SR-CORRIDOR-EDGE" "SR-ROAD-STYLE" "SR-TRANSIT-ANCHOR" "SR-RAMP"))))
+                    (not (sr:junction-layout-p (entget en)))
                     (droad:planar-center-p en)
                     (not (droad:get-width-xdata en nil)))
              (progn
@@ -1209,20 +1215,29 @@
   entity
 )
 
-(defun sr:poly (pts closed layer / data point vertices)
+(defun sr:make-poly (vertices closed layer / data vertex point)
+  (foreach vertex vertices
+    (setq point (car vertex)
+          data (cons (cons 10 (list (car point) (cadr point))) data))
+    (if (/= 0.0 (cdr vertex))
+      (setq data (cons (cons 42 (cdr vertex)) data))))
+  (if (entmake (append
+                 (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 layer)
+                       '(100 . "AcDbPolyline") (cons 90 (length vertices))
+                       (cons 70 (if closed 1 0)) (cons 38 (caddr (caar vertices))))
+                 (reverse data)))
+    (sr:own (entlast))
+    (exit))
+)
+
+(defun sr:poly (pts closed layer)
   (cond
     ((< (length pts) 2) nil)
     (sr:previewing
      (while (cdr pts)
        (grdraw (trans (car pts) 0 1) (trans (cadr pts) 0 1) 3)
        (setq pts (cdr pts))))
-    (T
-     (foreach point pts
-       (setq vertices (cons (cons 10 (list (car point) (cadr point))) vertices)))
-     (setq data (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 layer)
-                      '(100 . "AcDbPolyline") (cons 90 (length pts))
-                      (cons 70 (if closed 1 0)) (cons 38 (caddr (car pts)))))
-     (if (entmake (append data (reverse vertices))) (sr:own (entlast)) (exit))))
+    (T (sr:make-poly (mapcar '(lambda (point) (cons point 0.0)) pts) closed layer)))
 )
 
 (defun sr:circle (pt radius layer / data)
@@ -1320,7 +1335,9 @@
 )
 
 (defun sr:units-for-drawing ()
-  (or (sr:read-drawing-units) (sr:user-units))
+  (cond
+    ((sr:read-drawing-units))
+    (T (sr:user-units)))
 )
 
 (defun sr:unit-scale ()
@@ -1343,7 +1360,7 @@
 (defun sr:unit-keyword (label default / entry keyword keywords choices codes)
   (setq keywords "" choices "")
   (foreach entry sr:units
-    (setq keyword (or (cadddr entry) (cadr entry))
+    (setq keyword (if (cadddr entry) (cadddr entry) (cadr entry))
           keywords (strcat keywords (if codes " " "") keyword)
           choices (strcat choices (if codes "/" "") keyword)
           codes (cons (cons keyword (car entry)) codes)))
@@ -1603,9 +1620,13 @@
   (reverse result)
 )
 
-(defun sr:axis-signature (axis / item text index code first second)
+(defun sr:axis-signature (axis)
+  (sr:geometry-signature (entget axis))
+)
+
+(defun sr:geometry-signature (data / item text index code first second)
   (setq first 0 second 0)
-  (foreach item (entget axis)
+  (foreach item data
     (if (member (car item) '(0 10 11 38 40 42 50 51 70 210))
       (progn
         (setq text (vl-prin1-to-string item) index 1)
@@ -1770,6 +1791,7 @@
      (princ "\nUnlock the alignment and affected corridor layers before building.") nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL")))
      (princ "\nSet UNDO Control to All to group this corridor update.") nil)
+    ((not (srj:ramp-editable-p axis model)) nil)
     ((not (sr:accept-junction-rebuild old)) nil)
     (T
      (setq doc (vla-get-ActiveDocument (vlax-get-acad-object))
@@ -2148,28 +2170,35 @@
                  approach (sr:number "Entry taper length" (sr:default 'turn-taper) nil))
            (initget "Left Right")
            (if (not (equal "Left" (getkword "\nWiden to [Left/Right] <Right>: "))) (setq width (- width)))
-           (sr:draw-turn-lane origin direction width length approach))
+           (sr:draw-turn-lane origin direction width length approach)
+           (setq sr:junction-finish (srj:turn-lane-finish origin direction width length approach
+                                      (sr:default 'marking-width))))
           ((member kind '("Tee" "Cross"))
            (setq width (sr:number "Approach width" (sr:default 'approach-width) nil)
                  approach (sr:number "Approach length beyond intersection" (sr:default 'approach-length) nil)
                  corner (sr:number "Corner radius" (sr:default 'junction-radius) T))
            (if (>= corner approach)
              (progn (princ "\nCorner radius must be less than the approach length.") (exit)))
-           (sr:draw-junction kind origin direction width approach corner))
+           (sr:draw-junction kind origin direction width approach corner)
+           (setq sr:junction-finish (srj:template-finish kind origin direction width approach corner
+                                      (sr:default 'marking-width))))
           ((equal kind "Roundabout")
            (setq radius (sr:number "Outer radius" (sr:default 'roundabout-radius) nil)
                  width (sr:number "Circulating width" (* radius 0.45) nil)
                  opening (sr:number "Approach width" (min (sr:default 'approach-width) radius) nil)
                  approach (sr:number "Approach length beyond circle" (sr:default 'roundabout-approach) nil))
            (if (sr:roundabout-fits-p radius width opening)
-             (sr:draw-roundabout origin direction radius width opening approach)
+             (progn
+               (sr:draw-roundabout origin direction radius width opening approach)
+               (setq sr:junction-finish (srj:roundabout-finish origin direction radius width opening approach
+                                          (sr:default 'marking-width))))
              (princ "\nUse a circulating width smaller than the radius and narrower approaches.")))))
         (princ "\nPick two distinct plan points."))))
   (princ)
 )
 
-(defun sr:feature (kind / *error* sr:new sr:owner sr:previewing sr:collect-plan sr:plan-items
-                        doc undo item layer)
+(defun sr:feature (kind / *error* sr:new sr:owner sr:previewing sr:collect-plan sr:plan-items sr:junction-finish
+                        doc undo item layer action)
   (defun *error* (msg)
     (redraw)
     (foreach item sr:new (if (entget item) (entdel item)))
@@ -2179,8 +2208,6 @@
     (princ)
   )
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
-  (vla-StartUndoMark doc)
-  (setq undo T)
   (if (member kind '("FromRoads" "Tee" "Cross" "Roundabout" "TurnLane"))
     (progn
       (setq sr:collect-plan T sr:previewing T)
@@ -2188,19 +2215,32 @@
       (setq sr:collect-plan nil sr:previewing nil)
       (if sr:plan-items
         (progn
-          (initget "Apply Cancel")
-          (if (equal "Apply" (getkword "\nJunction preview [Apply/Cancel] <Cancel>: "))
-            (progn
-              (setq layer (cond ((equal kind "Roundabout") "SR-ROUNDABOUT")
-                                ((equal kind "TurnLane") "SR-TURN-LANE")
-                                (T "SR-JUNCTION")))
-              (sr:layer layer 2)
-              (foreach item (reverse sr:plan-items) (apply (car item) (cdr item)))))))
+          (initget (if sr:junction-finish "Apply Finish Cancel" "Apply Cancel"))
+          (setq action (getkword (if sr:junction-finish
+                         "\nJunction preview [Apply/Finish/Cancel] <Cancel>: "
+                         "\nJunction preview [Apply/Cancel] <Cancel>: ")))
+          (cond
+            ((equal action "Apply")
+             (setq undo (sr:begin-undo doc)
+                   layer (cond ((equal kind "Roundabout") "SR-ROUNDABOUT")
+                               ((equal kind "TurnLane") "SR-TURN-LANE")
+                               (T "SR-JUNCTION")))
+             (sr:layer layer 2)
+             (foreach item (reverse sr:plan-items) (apply (car item) (cdr item))))
+            ((equal action "Finish")
+             (redraw)
+             (srj:finish-preview sr:junction-finish)
+             (initget "Build Cancel")
+             (if (equal "Build" (getkword "\nPavement and edge markings [Build/Cancel] <Cancel>: "))
+               (progn
+                 (setq undo (sr:begin-undo doc))
+                 (srj:finish-write sr:junction-finish (sr:default 'marking-width))))))))
       (redraw))
-    (sr:plan kind))
-  (setq sr:new nil)
-  (vla-EndUndoMark doc)
-  (setq undo nil)
+    (progn
+      (setq undo (sr:begin-undo doc))
+      (sr:plan kind)))
+  (if undo (vla-EndUndoMark doc))
+  (setq undo nil sr:new nil)
   (princ)
 )
 
@@ -2351,6 +2391,8 @@
   (if (and (setq hit (entsel "\nPick an alignment on the side that leaves the junction: "))
            (setq axis (sr:corridor-source (car hit)))
            (member (cdr (assoc 0 (entget axis))) '("LINE" "ARC" "LWPOLYLINE"))
+           (not (sr:junction-layout-p (entget axis)))
+           (not (srj:ramp-data axis))
            (droad:planar-center-p axis) (not (vlax-curve-isClosed axis))
            (setq at (sr:station-at-wcs axis origin) pick (sr:station-at-pick axis (cadr hit)))
            (setq position (vlax-curve-getPointAtDist axis at))
@@ -2382,8 +2424,15 @@
       (princ "\nChoose an open horizontal alignment passing through the junction on the same level.")))
 )
 
-(defun srj:arm-corner (origin first second radius / gap u v a b far-a far-b corner fillet p q)
-  (setq gap (droad:ccw-diff (car first) (car second))
+(defun srj:arm-extent (arm tangent / picked)
+  (setq picked (nth 5 arm))
+  (if (> picked tangent)
+    picked
+    (+ tangent (* 0.5 (min (- (nth 4 arm) tangent) (+ (caddr arm) (cadddr arm))))))
+)
+
+(defun srj:arm-corner (origin first second radius / gap u v a b far-a far-b corner fillet p q tolerance)
+  (setq tolerance (sr:tol 1e-8) gap (droad:ccw-diff (car first) (car second))
         u (cadr first) v (cadr second)
         a (sr:local origin u 0.0 (caddr first))
         b (sr:local origin v 0.0 (- (cadddr second)))
@@ -2402,11 +2451,12 @@
               (< (srj:dot (mapcar '- q b) v) (- (nth 4 second) 1e-6)))
        (progn
          ;; Draw each arm at least past its tangent point, even when the pick was closer.
-         (setq far-a (sr:local a u (max (nth 5 first) (srj:dot (mapcar '- p a) u)) 0.0)
-               far-b (sr:local b v (max (nth 5 second) (srj:dot (mapcar '- q b) v)) 0.0))
+         (setq far-a (sr:local a u (srj:arm-extent first (srj:dot (mapcar '- p a) u)) 0.0)
+               far-b (sr:local b v (srj:arm-extent second (srj:dot (mapcar '- q b) v)) 0.0))
        (if fillet
-         (list (list far-a p) (list q far-b) fillet)
-         (list (list far-a corner far-b) nil nil))))))
+         (list (if (equal far-a p tolerance) (list p) (list far-a p))
+               (if (equal far-b q tolerance) (list q) (list q far-b)) fillet)
+         (list (droad:dedupe-pts (list far-a corner far-b) tolerance) nil nil))))))
 )
 
 (defun srj:layout-outline (plan / result item path arc)
@@ -2449,18 +2499,22 @@
       (setq radius (sr:number "Corner radius" (sr:default 'junction-radius) T))
       (if (setq plan (srj:road-layout origin arms radius))
         (foreach item plan
-          (sr:plan-geometry 'sr:poly (list (car item) nil "SR-JUNCTION"))
-          (if (cadr item) (sr:plan-geometry 'sr:poly (list (cadr item) nil "SR-JUNCTION")))
+          (if (cdar item) (sr:plan-geometry 'sr:poly (list (car item) nil "SR-JUNCTION")))
+          (if (cdadr item) (sr:plan-geometry 'sr:poly (list (cadr item) nil "SR-JUNCTION")))
           (if (setq fillet (caddr item))
             (sr:plan-geometry 'sr:arc (list (caddr fillet) radius (cadddr fillet) (nth 4 fillet) "SR-JUNCTION"))))
         (princ "\nThe arms overlap, coincide or are too short for this radius. Check the picks and widths."))))
 )
 (defun c:SRJUNCTION (/ option)
-  (if (sr:ready-p)
-    (progn
-      (initget "FromRoads Tee Cross Roundabout TurnLane")
-      (setq option (getkword "\nJunction [FromRoads/Tee/Cross/Roundabout/TurnLane] <Cross>: "))
-      (sr:feature (if option option "Cross"))))
+  (cond
+    ((not (sr:ready-p)) nil)
+    ((/= 0 (logand 2 (getvar "UNDOCTL"))) (princ "\nEnable UNDO (All) first."))
+    (T
+      (initget "FromRoads Tee Cross Roundabout TurnLane Diverge Merge RampClear")
+      (setq option (getkword "\nJunction [FromRoads/Tee/Cross/Roundabout/TurnLane/Diverge/Merge/RampClear] <Cross>: "))
+      (if (member option '("Diverge" "Merge" "RampClear"))
+        (srj:ramp-command option)
+        (sr:feature (if option option "Cross")))))
   (princ)
 )
 
@@ -2883,11 +2937,12 @@
 )
 
 (defun sr:quick-eligible-p (axis / data)
-  (setq data (entget axis '("SR-CORRIDOR" "SR-CORRIDOR-EDGE" "SR-ROAD-STYLE" "SR-TRANSIT-ANCHOR" "DROAD_APP")))
+  (setq data (entget axis '("SR-CORRIDOR" "SR-CORRIDOR-EDGE" "SR-ROAD-STYLE" "SR-TRANSIT-ANCHOR" "DROAD_APP" "SR-RAMP")))
   (and (equal "Model" (cdr (assoc 410 data)))
        (member (cdr (assoc 0 data)) '("LINE" "ARC" "LWPOLYLINE"))
        (not (assoc -3 data))
        (not (equal "ROAD-EDGE" (strcase (cdr (assoc 8 data)))))
+       (not (sr:junction-layout-p data))
        (sr:writable-p axis)
        (not (vlax-curve-isClosed axis))
        (droad:planar-center-p axis))
@@ -2917,9 +2972,14 @@
       (entmod (append (entget axis) '((-3 ("SR-CORRIDOR"))))))
 )
 
-(defun sr:quick-build (axes profile scheme dimensions
+(defun sr:quick-build (axes profile scheme dimensions)
+  (sr:build-roads axes nil profile scheme dimensions)
+)
+
+;; Create a sketched source inside the same undo group as its corridor.
+(defun sr:build-roads (axes draft profile scheme dimensions
                        / *error* sr:new sr:owner sr:previewing
-                         doc undo-open writing axis writes item result undo-failed rollback-failed locked paintable)
+                         doc undo-open writing axis writes item result undo-failed rollback-failed locked paintable draft-layer)
   (defun *error* (msg)
     (foreach item writes
       (setq result (vl-catch-all-apply 'sr:quick-clear-model (list item)))
@@ -2943,12 +3003,17 @@ Quick Build could not finish cleanup. Use U to undo the batch."
 Quick Build stopped. No corridors from this batch were kept.")))
     (princ)
   )
+  (setq draft-layer (if draft (getvar "CLAYER")))
   (cond
-    ((null axes) nil)
+    ((not (or axes draft)) nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL")))
      (princ "\nSet UNDO Control to All to undo Quick Build as one operation.")
      nil)
-    ((setq locked (sr:quick-locked-layer profile))
+    ((setq locked (cond
+                    ((sr:quick-locked-layer profile))
+                    ((and draft-layer
+                          (/= 0 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" draft-layer))))))
+                     draft-layer)))
      (princ (strcat "
 Unlock layer " locked " before using Quick Build."))
      nil)
@@ -2956,6 +3021,7 @@ Unlock layer " locked " before using Quick Build."))
      (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
      (setq undo-open (sr:begin-undo doc))
      (setq writing T)
+     (if draft (setq axes (list (sr:make-poly (sr:draft-vertices draft) nil draft-layer))))
      (regapp "SR-CORRIDOR")
      (regapp "SR-CORRIDOR-EDGE")
      (foreach axis axes
@@ -3016,17 +3082,20 @@ Could not save the corridor data on alignment "
   (if (eq result 'unavailable) (sr:configure profile) result)
 )
 
+(defun sr:configure-current-profile ()
+  (sr:configure-profile
+    (cond
+      ((sr:quick-profile))
+      (T (sr:default-profile))))
+)
+
 (defun c:SRPROFILE (/ profile saved)
-  (if (sr:ensure-units)
+  (if (and (sr:ensure-units) (setq profile (sr:configure-current-profile)))
     (progn
-      (setq profile (or (sr:quick-profile) (sr:default-profile))
-            profile (sr:configure-profile profile))
-      (if profile
-        (progn
-          (setq saved (sr:remember-quick-profile profile))
-          (princ (if (and saved (not (vl-catch-all-error-p saved)))
-                    "\nQuick Build profile saved."
-                    "\nCould not save the Quick Build profile."))))))
+      (setq saved (sr:remember-quick-profile profile))
+      (princ (if (and saved (not (vl-catch-all-error-p saved)))
+                "\nQuick Build profile saved."
+                "\nCould not save the Quick Build profile."))))
   (princ)
 )
 
@@ -3217,29 +3286,33 @@ Could not save the corridor data on alignment "
       (reverse points)))
 )
 
-(defun srj:pick-edge (prompt / hit entity data type application points segment)
+(defun srj:pick-edge (prompt / hit entity data type application managed points segment)
   (if (setq hit (entsel prompt))
     (progn
       (setq entity (car hit)
             data (entget entity '("*"))
             type (cdr (assoc 0 data))
-            application (cdr (assoc -3 data)))
+            application (cdr (assoc -3 data))
+            managed (cdr (assoc "SR-CORRIDOR-EDGE" application)))
       (cond
         ((not (equal (cdr (assoc 410 data)) "Model"))
          (princ "\nSelect an edge in Model Space.") nil)
         ((or (assoc "SR-CORRIDOR" application) (assoc "DROAD_APP" application) (assoc "SR-ROAD-STYLE" application) (assoc "SR-TRANSIT-ANCHOR" application))
          (princ "\nThe selected object is a source alignment. Select a boundary edge.") nil)
+        ((or (assoc "SR-RAMP" application)
+              (srj:ramp-links (cdr (assoc 1005 managed))))
+         (princ "\nUse Junction Layout > RampClear before trimming an edge linked to a ramp.") nil)
         ((not (sr:writable-p entity))
          (princ "\nUnlock this road-edge layer before connecting.") nil)
         ((and (equal type "ARC") (droad:planar-center-p entity))
          (list entity data nil (vlax-curve-getClosestPointTo entity (trans (cadr hit) 1 0))
-               (assoc "SR-CORRIDOR-EDGE" application)))
+               managed))
         ((and (or (equal type "LINE")
                   (and (equal type "LWPOLYLINE") (srj:straight-poly-p data)))
               (droad:planar-center-p entity)
               (setq points (srj:points data))
               (setq segment (srj:closest-segment points (trans (cadr hit) 1 0))))
-         (list entity data points segment (assoc "SR-CORRIDOR-EDGE" application)))
+         (list entity data points segment managed))
         (T
          (princ "\nUse a horizontal LINE, ARC or open straight zero-width lightweight polyline.")
          nil))))
@@ -3321,11 +3394,15 @@ Could not save the corridor data on alignment "
   (if (srj:arc-edge-p edge) (nth 3 edge) (cadddr (nth 3 edge)))
 )
 
-(defun srj:on-picked-segment (edge corner / segment p q)
+(defun srj:on-picked-segment (edge corner / segment p q direction along offset tolerance)
   (if (srj:arc-edge-p edge) T
     (progn
-      (setq segment (nth 3 edge) p (cadr segment) q (caddr segment))
-      (equal (distance p q) (+ (distance p corner) (distance q corner)) 1e-6)))
+      (setq segment (nth 3 edge) p (cadr segment) q (caddr segment)
+            direction (droad:unit-vec (mapcar '- q p))
+            offset (mapcar '- corner p) along (srj:dot direction offset)
+            tolerance (sr:tol 1e-6))
+      (and (<= (- tolerance) along (+ (distance p q) tolerance))
+           (<= (abs (srj:cross direction offset)) tolerance))))
 )
 
 (defun srj:curve-trim (edge corner / axis at pick lo hi)
@@ -3343,18 +3420,132 @@ Could not save the corridor data on alignment "
       (srj:trimmed-points (caddr edge) at corner)))
 )
 
-(defun srj:curve-plan (first second / coords pt rank best corner p q)
+;; Return the shared point, 'overlap, or nil for two bounded XY segments.
+(defun srj:segment-contact (a b c d tolerance / ab cd ac ab-length cd-length divisor
+                                                   low high first second reach-a reach-b)
+  (setq ab (mapcar '- b a) cd (mapcar '- d c) ac (mapcar '- c a)
+        ab-length (distance a b) cd-length (distance c d)
+        reach-a (* tolerance ab-length) reach-b (* tolerance cd-length)
+        divisor (srj:cross ab cd))
+  (cond
+    ((or (and (<= (abs (srj:cross ab ac)) reach-a)
+              (<= (abs (srj:cross ab (mapcar '- d a))) reach-a))
+         (and (<= (abs (srj:cross cd (mapcar '- a c))) reach-b)
+              (<= (abs (srj:cross cd (mapcar '- b c))) reach-b)))
+     (setq first (/ (srj:dot ab ac) ab-length)
+           second (/ (srj:dot ab (mapcar '- d a)) ab-length)
+           low (max 0.0 (min first second)) high (min ab-length (max first second)))
+     (cond
+       ((> (- high low) tolerance) 'overlap)
+       ((>= high (- low tolerance))
+        (mapcar '+ a (srj:scaled ab (/ (min ab-length (* 0.5 (+ high low))) ab-length))))))
+    ((> (abs divisor) (* 1e-15 ab-length cd-length))
+     (setq first (/ (srj:cross ac cd) divisor)
+           second (/ (srj:cross ac ab) divisor)
+           reach-a (/ tolerance ab-length) reach-b (/ tolerance cd-length))
+     (if (and (<= (- reach-a) first (+ 1.0 reach-a))
+              (<= (- reach-b) second (+ 1.0 reach-b)))
+       (mapcar '+ a (srj:scaled ab first)))))
+)
+
+(defun srj:connection-xy (point)
+  (list (car point) (cadr point) 0.0)
+)
+
+(defun srj:connection-path (points tolerance / point result)
+  (foreach point points
+    (setq point (srj:connection-xy point))
+    (if (or (null result) (> (distance point (car result)) tolerance))
+      (setq result (cons point result))))
+  (reverse result)
+)
+
+;; Segment records are sorted by the dominant coordinate's lower bound.
+;; Each has a unique ID so VL-SORT does not drop coincident segments.
+(defun srj:connection-segments (paths / all x-span y-span axis other path path-id serial a b low high segments)
+  (setq all (apply 'append paths)
+        x-span (- (apply 'max (mapcar 'car all)) (apply 'min (mapcar 'car all)))
+        y-span (- (apply 'max (mapcar 'cadr all)) (apply 'min (mapcar 'cadr all)))
+        axis (if (>= x-span y-span) 0 1)
+        other (- 1 axis) path-id 0 serial 0)
+  (foreach path paths
+    (setq a (car path))
+    (foreach b (cdr path)
+      (setq low (list (min (nth axis a) (nth axis b)) (min (nth other a) (nth other b)))
+            high (list (max (nth axis a) (nth axis b)) (max (nth other a) (nth other b)))
+            segments (cons (list low high path-id serial (list a b)) segments)
+            a b serial (1+ serial)))
+    (setq path-id (1+ path-id)))
+  (vl-sort segments '(lambda (a b)
+    (if (= (caar a) (caar b)) (< (cadddr a) (cadddr b)) (< (caar a) (caar b)))))
+)
+
+(defun srj:connection-end-p (point path tolerance)
+  (or (<= (distance point (car path)) tolerance)
+      (<= (distance point (last path)) tolerance))
+)
+
+(defun srj:connection-pair-ok-p (a b seams tolerance / first second ends-a ends-b allowed contact)
+  (setq first (caddr a) second (caddr b) ends-a (nth 4 a) ends-b (nth 4 b)
+        contact (srj:segment-contact (car ends-a) (cadr ends-a) (car ends-b) (cadr ends-b) tolerance))
+  (cond
+    ((null contact) T)
+    ((eq contact 'overlap) nil)
+    ((= first second)
+     (and (= (abs (- (cadddr a) (cadddr b))) 1)
+          (srj:connection-end-p contact ends-a tolerance)
+          (srj:connection-end-p contact ends-b tolerance)))
+    ((setq allowed (cdr (assoc (list (min first second) (max first second)) seams)))
+     (and (<= (distance contact allowed) tolerance)
+          (srj:connection-end-p allowed ends-a tolerance)
+          (srj:connection-end-p allowed ends-b tolerance))))
+)
+
+(defun srj:connection-valid-p (first-points second-points fillet corner / tolerance first second arc
+                                                                        seam-a seam-b seams segments cursor a b valid)
+  (setq tolerance (sr:tol 1e-6)
+        first (srj:connection-path first-points tolerance)
+        second (srj:connection-path second-points tolerance)
+        seam-a (srj:connection-xy (if fillet (car fillet) corner))
+        seam-b (srj:connection-xy (if fillet (cadr fillet) corner))
+        arc (if fillet (srj:connection-path (srj:arc-points fillet) tolerance)))
+  (if (and (cdr first) (cdr second)
+           (srj:connection-end-p seam-a first tolerance)
+           (srj:connection-end-p seam-b second tolerance)
+           (or (null fillet)
+               (and (cdr arc)
+                    (srj:connection-end-p seam-a arc tolerance)
+                    (srj:connection-end-p seam-b arc tolerance))))
+    (progn
+      (setq seams (if fillet (list (cons '(0 2) seam-a) (cons '(1 2) seam-b))
+                             (list (cons '(0 1) seam-a)))
+            segments (srj:connection-segments (if fillet (list first second arc) (list first second)))
+            valid T)
+      (while (and segments valid)
+        (setq a (car segments) cursor (cdr segments))
+        (while (and cursor valid (<= (caaar cursor) (+ (caadr a) tolerance)))
+          (setq b (car cursor))
+          (if (and (<= (cadar a) (+ (cadadr b) tolerance))
+                   (<= (cadar b) (+ (cadadr a) tolerance)))
+            (setq valid (srj:connection-pair-ok-p a b seams tolerance)))
+          (setq cursor (cdr cursor)))
+        (setq segments (cdr segments)))
+      valid))
+)
+
+(defun srj:curve-plan (first second / coords pt rank best plan p q)
   (setq coords (vlax-invoke (vlax-ename->vla-object (car first)) 'IntersectWith
                             (vlax-ename->vla-object (car second)) 0))
   (while coords
     (setq pt (list (car coords) (cadr coords) (caddr coords)) coords (cdddr coords)
           rank (+ (distance pt (srj:pick-point first)) (distance pt (srj:pick-point second))))
     (if (and (or (null best) (< rank best))
-             (srj:on-picked-segment first pt) (srj:on-picked-segment second pt))
-      (setq best rank corner pt)))
-  (if (and corner (cdr (setq p (srj:curve-trim first corner)))
-                  (cdr (setq q (srj:curve-trim second corner))))
-    (list p q nil corner 0.0 0.0)
+             (srj:on-picked-segment first pt) (srj:on-picked-segment second pt)
+             (cdr (setq p (srj:curve-trim first pt)))
+             (cdr (setq q (srj:curve-trim second pt)))
+             (srj:connection-valid-p p q nil pt))
+      (setq best rank plan (list p q nil pt 0.0 0.0))))
+  (if plan plan
     (progn (princ "\nPick intersecting edges on the portions to retain.") nil))
 )
 
@@ -3379,9 +3570,12 @@ Could not save the corridor data on alignment "
          (setq fillet (srj:fillet corner (caddr first-side) (caddr second-side) radius))))
      (setq p (srj:trimmed-points (caddr first) first-side (if fillet (car fillet) corner))
            q (srj:trimmed-points (caddr second) second-side (if fillet (cadr fillet) corner)))
-     (if (and (cdr p) (cdr q))
-       (list p q fillet corner (nth 4 first-side) (nth 4 second-side))
-       (progn (princ "\nThe proposed connection would remove an entire edge.") nil))))
+     (cond
+       ((not (and (cdr p) (cdr q)))
+        (princ "\nThe proposed connection would remove an entire edge.") nil)
+       ((not (srj:connection-valid-p p q fillet corner))
+        (princ "\nThe proposed connection crosses or overlaps a retained edge.") nil)
+       (T (list p q fillet corner (nth 4 first-side) (nth 4 second-side))))))
 )
 
 (defun srj:vertex-ids (data / pair point ids)
@@ -3428,10 +3622,10 @@ Could not save the corridor data on alignment "
     (list extent))
 )
 
-(defun srj:mark (data ranges / applications marker entry)
+(defun srj:mark (data ranges signature / applications marker entry)
   (setq applications (cdr (assoc -3 data))
         marker (assoc "SR-JUNCTION-EDIT" applications)
-        entry (append '("SR-JUNCTION-EDIT" (1070 . 2))
+        entry (append (list "SR-JUNCTION-EDIT" '(1070 . 2) (cons 1000 signature))
                  (if ranges
                    (apply 'append
                      (mapcar '(lambda (range)
@@ -3441,29 +3635,49 @@ Could not save the corridor data on alignment "
     (srj:put-marker data entry))
 )
 
-(defun srj:edge-trim-ranges (edge points / source extent data prior start-point end-point cut-start cut-end result)
+;; Replace only the cuts on the ends that moved. An unchanged offset
+;; endpoint can project away from its old station at a bend, so keep its tag.
+(defun srj:replace-trim-ranges (extent prior low high / start finish range result)
+  (setq start (car extent) finish (cadr extent))
+  (foreach range prior
+    (if (and (not (and low (<= (car range) (+ start 1e-6))))
+             (not (and high (>= (cadr range) (- finish 1e-6)))))
+      (setq result (cons range result))))
+  (if (and low (> (min low finish) (+ start 1e-6)))
+    (setq result (cons (list start (min low finish)) result)))
+  (if (and high (< (max high start) (- finish 1e-6)))
+    (setq result (cons (list (max high start) finish) result)))
+  (sr:merge-ranges result)
+)
+
+(defun srj:edge-trim-ranges (edge points / source extent prior ranges start-point end-point
+                                       start-changed end-changed start-station end-station reverse-order low high)
   (if (and (nth 4 edge) (= 2 (length (setq extent (sr:extent (nth 4 edge))))))
     (progn
-      (setq data (cadr edge)
-            prior (assoc "SR-JUNCTION-EDIT" (cdr (assoc -3 data)))
+      (setq prior (assoc "SR-JUNCTION-EDIT" (cdr (assoc -3 (cadr edge))))
+            ranges (if prior (srj:read-ranges (cdr prior) extent))
             source (handent (cdr (assoc 1005 (nth 4 edge))))
             start-point (if (srj:arc-edge-p edge) (vlax-curve-getStartPoint (car edge)) (car (caddr edge)))
-            end-point (if (srj:arc-edge-p edge) (vlax-curve-getEndPoint (car edge)) (last (caddr edge))))
-      (if prior (setq result (srj:read-ranges (cdr prior) extent)))
-      (if (and source (= 2 (length extent)))
-        (progn
-          (if (not (equal start-point (car points) 1e-6))
-            (if (setq cut-start (sr:station-at-wcs source (car points)))
-              (if (> (min cut-start (cadr extent)) (+ (car extent) 1e-6))
-                (setq result (cons (list (car extent) (min cut-start (cadr extent))) result)))
-              (setq result (list extent))))
-          (if (not (equal end-point (last points) 1e-6))
-            (if (setq cut-end (sr:station-at-wcs source (last points)))
-              (if (< (max cut-end (car extent)) (- (cadr extent) 1e-6))
-                (setq result (cons (list (max cut-end (car extent)) (cadr extent)) result)))
-              (setq result (list extent))))
-          (sr:merge-ranges result))
-        (list extent))))
+            end-point (if (srj:arc-edge-p edge) (vlax-curve-getEndPoint (car edge)) (last (caddr edge)))
+            start-changed (not (equal start-point (car points) 1e-6))
+            end-changed (not (equal end-point (last points) 1e-6)))
+      (cond
+        ((or (not source) (member extent ranges)) (list extent))
+        ((not (or start-changed end-changed)) ranges)
+        ((and (setq start-station (sr:station-at-wcs source start-point)
+                    end-station (sr:station-at-wcs source end-point))
+              start-station (not (equal start-station end-station 1e-6)))
+         (setq reverse-order (> start-station end-station))
+         (if start-changed (setq start-station (sr:station-at-wcs source (car points))))
+         (if end-changed (setq end-station (sr:station-at-wcs source (last points))))
+         (if (and start-station end-station
+                  (if reverse-order (> start-station end-station) (< start-station end-station)))
+           (progn
+             (setq low (if reverse-order (if end-changed end-station) (if start-changed start-station))
+                   high (if reverse-order (if start-changed start-station) (if end-changed end-station)))
+             (srj:replace-trim-ranges extent ranges low high))
+           (list extent)))
+        (T (list extent)))))
 )
 
 (defun srj:restore-edge (edge / data)
@@ -3474,7 +3688,7 @@ Could not save the corridor data on alignment "
   (entupd (car edge))
 )
 
-(defun srj:modified-edge (edge points ranges / data)
+(defun srj:modified-edge (edge points / data)
   (setq data (cadr edge))
   (cond
     ((srj:arc-edge-p edge)
@@ -3484,7 +3698,28 @@ Could not save the corridor data on alignment "
     (setq data (subst (cons 11 (cadr points)) (assoc 11 data)
                  (subst (cons 10 (car points)) (assoc 10 data) data))))
     (T (setq data (srj:poly-data data points))))
-  (if (nth 4 edge) (srj:mark data ranges) data)
+  data
+)
+
+;; A reversed straight boundary is the same geometry. A real MOVE,
+;; STRETCH or width/bulge edit must make the saved trim invalid.
+(defun srj:trim-signature (entity / data kind points first final)
+  (setq data (entget entity) kind (cdr (assoc 0 data)))
+  (if (and (or (equal kind "LINE")
+               (and (equal kind "LWPOLYLINE") (srj:straight-poly-p data)))
+           (droad:planar-center-p entity))
+    (progn
+      (setq points (srj:points data) first (car points) final (last points))
+      (if (or (> (car first) (car final))
+              (and (= (car first) (car final)) (> (cadr first) (cadr final))))
+        (setq points (reverse points)))
+      (sr:geometry-signature (cons (assoc 0 data) (mapcar '(lambda (point) (cons 10 point)) points))))
+    (sr:geometry-signature data))
+)
+
+(defun srj:save-edge-trim (edge ranges / entity)
+  (setq entity (car edge))
+  (entmod (srj:mark (entget entity '("*")) ranges (srj:trim-signature entity)))
 )
 
 (defun srj:draw-preview (points)
@@ -3545,7 +3780,7 @@ Could not save the corridor data on alignment "
       (setq pending (cons (list entity (car extent) (cadr extent)) pending))
       (setq extents (list nil))))
   (if (member nil extents)
-    (list extents all)
+    (list extents all (car all))
     (progn
       (setq changed T extents (sr:merge-ranges extents))
       (while (and changed pending)
@@ -3559,7 +3794,7 @@ Could not save the corridor data on alignment "
                 (setq extents (sr:merge-ranges (cons extent extents)) changed T)))
             (setq deferred (cons record deferred))))
         (setq pending deferred))
-      (list extents result)))
+      (list extents result (car all))))
 )
 
 ;; Returns T when the affected spans were repainted, or were checked and need no paint.
@@ -3567,8 +3802,8 @@ Could not save the corridor data on alignment "
   (if (and appearance (setq axis (handent owner)) (sr:model-valid-p (setq model (sr:model axis))))
     (progn
       (setq entity (car appearance) scheme (sr:style-scheme entity)
-            paintable (sr:paintable-spans axis model owner)
-            spans paintable)
+            paintable (sr:paintable-plan axis model owner)
+            spans (cdr paintable))
       (if (and spans (not (member nil extents)))
         (setq spans (vl-remove-if-not
           '(lambda (span) (vl-some '(lambda (range) (sr:ranges-overlap-p range span)) extents))
@@ -3579,9 +3814,16 @@ Could not save the corridor data on alignment "
         (T T))))
 )
 
+(defun srj:paint-intact-p (owner appearance / axis model)
+  (or (null appearance)
+      (and (setq axis (handent owner))
+           (sr:model-valid-p (setq model (sr:model axis)))
+           (sr:paintable-spans axis model owner)))
+)
+
 (defun srj:apply (first second plan ranges-a ranges-b / *error* doc undo first-changed second-changed
                   arc fillet appearance erased entity owner-a owner-b sr:new extents-a extents-b old-a old-b
-                  repaint-a repaint-b repainted)
+                  repaint-a repaint-b style-a style-b repainted)
   (defun *error* (msg)
     (if arc (entdel arc))
     (foreach entity sr:new (if (entget entity) (entdel entity)))
@@ -3596,22 +3838,30 @@ Could not save the corridor data on alignment "
         owner-b (cdr (assoc 1005 (nth 4 second))))
   (if owner-a
     (setq repaint-a (srj:affected-appearance owner-a (srj:owner-extents owner-a first second))
-          extents-a (car repaint-a) old-a (cadr repaint-a)))
+          extents-a (car repaint-a) old-a (cadr repaint-a)
+          style-a (if old-a old-a (if (caddr repaint-a) (list (caddr repaint-a))))))
   (if (and owner-b (not (equal owner-a owner-b)))
     (setq repaint-b (srj:affected-appearance owner-b (srj:owner-extents owner-b first second))
-          extents-b (car repaint-b) old-b (cadr repaint-b)))
+          extents-b (car repaint-b) old-b (cadr repaint-b)
+          style-b (if old-b old-b (if (caddr repaint-b) (list (caddr repaint-b))))))
   (setq appearance (append old-a old-b))
   (if (not (vl-every 'sr:writable-p appearance))
     (progn (princ "\nUnlock the road fill and marking layers first.") (exit)))
+  (if (not (and (srj:paint-intact-p owner-a style-a) (srj:paint-intact-p owner-b style-b)))
+    (progn (princ "\nRebuild or repair the corridor boundaries before connecting these painted roads.") (exit)))
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
   (setq undo (sr:begin-undo doc))
   (if (or (nth 4 first) (nth 4 second))
     (if (and (not (tblsearch "APPID" "SR-JUNCTION-EDIT")) (not (regapp "SR-JUNCTION-EDIT")))
       (progn (princ "\nUnable to register the corridor junction marker.") (exit))))
-  (if (not (setq first-changed (entmod (srj:modified-edge first (car plan) ranges-a))))
+  (if (not (setq first-changed (entmod (srj:modified-edge first (car plan)))))
     (progn (princ "\nCould not modify the first edge.") (exit)))
-  (if (not (setq second-changed (entmod (srj:modified-edge second (cadr plan) ranges-b))))
+  (if (not (setq second-changed (entmod (srj:modified-edge second (cadr plan)))))
     (progn (princ "\nCould not modify the second edge.") (exit)))
+  (if (and (nth 4 first) (not (srj:save-edge-trim first ranges-a)))
+    (progn (princ "\nCould not save the first edge's trim information.") (exit)))
+  (if (and (nth 4 second) (not (srj:save-edge-trim second ranges-b)))
+    (progn (princ "\nCould not save the second edge's trim information.") (exit)))
   (if (setq fillet (caddr plan))
     (if (entmake (list '(0 . "ARC") '(100 . "AcDbEntity") (assoc 8 (cadr first))
                        '(100 . "AcDbCircle") (cons 10 (caddr fillet))
@@ -3620,17 +3870,16 @@ Could not save the corridor data on alignment "
       (setq arc (entlast))
       (progn (princ "\nCould not create the corner arc.") (exit))))
   ;; Repaint both owners even when the first one fails.
-  (setq repainted (or (null old-a) (srj:repaint-owner owner-a extents-a old-a)))
-  (if (and old-b (not (srj:repaint-owner owner-b extents-b old-b)))
+  (setq repainted (or (null style-a) (srj:repaint-owner owner-a extents-a style-a)))
+  (if (and style-b (not (srj:repaint-owner owner-b extents-b style-b)))
     (setq repainted nil))
+  (if (not repainted)
+    (progn (princ "\nCould not validate the new paint boundaries. The connection was cancelled.") (exit)))
   (foreach entity appearance
     (if (entdel entity) (setq erased (cons entity erased)) (exit)))
   (if undo (vla-EndUndoMark doc))
   (setq undo nil first-changed nil second-changed nil arc nil erased nil)
-  (if appearance
-    (princ (if repainted
-             "\nRefreshed appearance around the trimmed corner."
-             "\nCleared appearance around the trimmed corner. Corridor edges could not be checked; fix them and run Surface & Markings to repaint.")))
+  (if (or style-a style-b) (princ "\nRefreshed appearance around the trimmed corner."))
   (entupd (car first))
   (entupd (car second))
   (princ "\nRoad edges connected.")
@@ -3930,27 +4179,41 @@ Could not save the corridor data on alignment "
   entity
 )
 
-(defun sr:style-solid (points layer / point vertices unique)
+(defun sr:hatch-polyline-data (vertices external / has-bulge data vertex point)
+  (setq has-bulge (vl-some '(lambda (vertex) (/= 0.0 (cdr vertex))) vertices))
+  (foreach vertex vertices
+    (setq point (car vertex) data (cons (list 10 (car point) (cadr point)) data))
+    (if has-bulge (setq data (cons (cons 42 (cdr vertex)) data))))
+  (append (list (cons 92 (if external 3 2)) (cons 72 (if has-bulge 1 0))
+                '(73 . 1) (cons 93 (length vertices)))
+          (reverse data) '((97 . 0)))
+)
+
+(defun sr:style-solid-loops (loops layer / outline vertices data entity)
+  (setq outline (car loops)
+        data (sr:hatch-polyline-data outline T))
+  (foreach vertices (cdr loops)
+    (setq data (append data (sr:hatch-polyline-data vertices nil))))
+  (if (entmake
+        (append
+          (list '(0 . "HATCH") '(100 . "AcDbEntity") (cons 8 layer)
+                '(100 . "AcDbHatch") (cons 10 (list 0.0 0.0 (caddr (caar outline))))
+                '(210 0.0 0.0 1.0) '(2 . "SOLID") '(70 . 1) '(71 . 0) (cons 91 (length loops)))
+          data '((75 . 0) (76 . 1) (98 . 0))))
+    (progn
+      (setq entity (sr:style-track))
+      (if sr:appearance-hatches (ssadd entity sr:appearance-hatches))
+      entity)
+    (progn (princ "\nAutoCAD could not create a solid hatch.") (exit)))
+)
+
+(defun sr:style-solid (points layer / point unique)
   (foreach point points
     (if (not (equal point (car unique) 1e-8)) (setq unique (cons point unique))))
   (if (equal (car unique) (car points) 1e-8) (setq unique (cdr unique)))
-  (setq points (reverse unique))
-  (if (>= (length points) 3)
-    (progn
-      (foreach point points
-        (setq vertices (cons (cons 10 (list (car point) (cadr point))) vertices)))
-      (if (entmake
-            (append
-              (list '(0 . "HATCH") '(100 . "AcDbEntity") (cons 8 layer)
-                    '(100 . "AcDbHatch") (cons 10 (list 0.0 0.0 (caddr (car points))))
-                    '(210 0.0 0.0 1.0) '(2 . "SOLID") '(70 . 1) '(71 . 0) '(91 . 1)
-                    '(92 . 3) '(72 . 0) '(73 . 1) (cons 93 (length points)))
-              (reverse vertices) '((97 . 0) (75 . 0) (76 . 1) (98 . 0))))
-        (progn
-          (setq point (sr:style-track))
-          (if sr:appearance-hatches (ssadd point sr:appearance-hatches))
-          point)
-        (progn (princ "\nAutoCAD could not create a solid hatch.") (exit)))))
+  (if (>= (length unique) 3)
+    (sr:style-solid-loops
+      (list (mapcar '(lambda (point) (cons point 0.0)) (reverse unique))) layer))
 )
 
 (defun sr:preview-path (points color / previous point vectors)
@@ -3975,7 +4238,11 @@ Could not save the corridor data on alignment "
 
 ;; Vertices have the form (point . bulge). The width is constant even through
 ;; a change in the lateral offset of the marking.
-(defun sr:style-line (vertices width layer linetype ltscale / vertex point data entity)
+(defun sr:style-line (vertices width layer linetype ltscale)
+  (sr:write-style-line vertices width layer linetype ltscale nil)
+)
+
+(defun sr:write-style-line (vertices width layer linetype ltscale closed / vertex point data entity)
   (foreach vertex vertices
     (setq point (car vertex)
           data (cons (cons 42 (cdr vertex))
@@ -3984,7 +4251,7 @@ Could not save the corridor data on alignment "
                  (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 layer))
                  (if linetype (list (cons 6 linetype) (cons 48 ltscale)))
                  (list '(100 . "AcDbPolyline") (cons 90 (length vertices))
-                       (cons 70 (if linetype 128 0)) (cons 43 width)
+                       (cons 70 (+ (if linetype 128 0) (if closed 1 0))) (cons 43 width)
                        (cons 38 (caddr (caar vertices))))
                  (reverse data)))
     (progn
@@ -4215,6 +4482,28 @@ Could not save the corridor data on alignment "
                           (not (equal sr:appearance-scheme "WhiteDash")) bounds-from bounds-to half))))
 )
 
+;; Suppress only the outer solid stripe opening into the taper, keeping all
+;; other carriageway markings and the pavement below the through lanes.
+(defun srj:ramp-outer-stripe (axis stations span first last bounds-from bounds-to half side
+                              / start finish masks range clipped piece a b factor sr:appearance-span)
+  (setq start (car span) finish (cadr span) masks (cdr (assoc side sr:ramp-masks))
+        sr:appearance-span (list start finish))
+  (foreach range masks
+    (if (sr:ranges-overlap-p range span)
+      (setq clipped (cons (list (max start (car range)) (min finish (cadr range))) clipped))))
+  (if (null clipped)
+    (sr:bounded-stripe axis stations start finish first last nil nil bounds-from bounds-to half)
+    (if (and (sr:stripe-fits-p first (car bounds-from) (cadr bounds-from) half)
+             (sr:stripe-fits-p last (car bounds-to) (cadr bounds-to) half))
+      (progn
+        (setq factor (/ (- last first) (- finish start)))
+        (foreach piece (sr:span-without-ranges span clipped)
+          (setq a (car piece) b (cadr piece) sr:appearance-span (list a b))
+          (sr:style-stripe axis (sr:stations axis a b) a b
+            (+ first (* factor (- a start))) (+ first (* factor (- b start))) nil nil)))
+      (setq sr:style-skipped T)))
+)
+
 (defun sr:style-spans (axis spans / span start finish from to stations index sign points pairs edge material
                                   current next inner outer sr:dash-phases sr:envelope previous
                                   inner-first inner-last opposite sr:appearance-span sr:appearance-original-start sr:style-skipped
@@ -4256,8 +4545,11 @@ Could not save the corridor data on alignment "
                   (sr:bounded-stripe axis stations start finish (+ inner-first inset) (+ inner-last inset)
                                     nil nil bounds-from bounds-to half))))
             (setq shift (if (sr:style-road-band-p next) 0.0 inset))
-            (sr:bounded-stripe axis stations start finish (- (car edge) shift) (- (cadr edge) shift)
-                              (sr:style-road-band-p next) nil bounds-from bounds-to half)))
+            (if (and axis sr:ramp-masks (null (cdr pairs)))
+              (srj:ramp-outer-stripe axis stations span (- (car edge) shift) (- (cadr edge) shift)
+                bounds-from bounds-to half (if (= index 0) 1 -1))
+              (sr:bounded-stripe axis stations start finish (- (car edge) shift) (- (cadr edge) shift)
+                (sr:style-road-band-p next) nil bounds-from bounds-to half))))
         (setq inner outer previous current inner-first (car edge) inner-last (cadr edge) pairs (cdr pairs))))
     (sr:style-center axis stations span from to half)
     (if (and sr:style-skipped (not sr:appearance-preview))
@@ -4276,7 +4568,12 @@ Could not save the corridor data on alignment "
   result
 )
 
-(defun sr:paintable-spans (axis model owner / span spans groups edges good invalid marker ranges edge pieces sr:trim-allowed)
+(defun sr:paintable-spans (axis model owner)
+  (cdr (sr:paintable-plan axis model owner))
+)
+
+;; A verified plan may contain no remaining paint after a complete trim.
+(defun sr:paintable-plan (axis model owner / span spans groups edges good invalid marker signature ranges edge pieces sr:trim-allowed)
   (setq spans (sr:spans axis model)
         groups (sr:span-inventory axis spans (sr:old-edges owner)))
   (if groups
@@ -4284,14 +4581,17 @@ Could not save the corridor data on alignment "
       (setq edges (cdr (assoc span groups)) ranges nil sr:trim-allowed nil)
       (foreach edge edges
         (if (setq marker (cdadr (assoc -3 (entget edge '("SR-JUNCTION-EDIT")))))
-          (setq ranges (append ranges (srj:read-ranges marker (list (car span) (cadr span))))
-                sr:trim-allowed T)))
+          (if (and (setq signature (cdr (assoc 1000 marker)))
+                   (not (equal signature (srj:trim-signature edge))))
+            (setq invalid T)
+            (setq ranges (append ranges (srj:read-ranges marker (list (car span) (cadr span))))
+                  sr:trim-allowed T))))
       (setq pieces (if ranges (sr:span-without-ranges span ranges) (list span)))
       (cond
         ((null pieces) (princ "\nSkipping the fully trimmed span."))
         ((sr:span-boundaries-valid-p axis span edges) (setq good (append good pieces)))
         (T (setq invalid T)))))
-  (if (not invalid) good)
+  (if (and groups (not invalid)) (cons T good))
 )
 
 (defun sr:check-paint-layers (spans scheme / span profile side band material)
@@ -4313,8 +4613,9 @@ Could not save the corridor data on alignment "
 
 (defun sr:style-render (axis spans owner scheme sr:appearance-dimensions
                         / sr:appearance-owner sr:appearance-scheme sr:appearance-hatches sr:appearance-lines
-                          sr:marking-runs)
-  (setq sr:appearance-owner owner sr:appearance-scheme scheme sr:appearance-hatches (ssadd) sr:appearance-lines (ssadd))
+                          sr:marking-runs sr:ramp-masks)
+  (setq sr:appearance-owner owner sr:appearance-scheme scheme sr:appearance-hatches (ssadd) sr:appearance-lines (ssadd)
+        sr:ramp-masks (srj:ramp-masks owner))
   (sr:check-paint-layers spans scheme)
   (regapp "SR-ROAD-STYLE")
   (sr:style-spans axis spans)
@@ -4323,6 +4624,7 @@ Could not save the corridor data on alignment "
     (vl-cmdf "_.DRAWORDER" sr:appearance-hatches "" "_Front"))
   (if (> (sslength sr:appearance-lines) 0)
     (vl-cmdf "_.DRAWORDER" sr:appearance-lines "" "_Front"))
+  (srj:ramp-front-marks owner)
 )
 
 (defun sr:style-scheme (entity)
@@ -4351,7 +4653,8 @@ Could not save the corridor data on alignment "
   (if value (sr:display-to-m value) current)
 )
 
-(defun sr:style-change (axis model scheme dimensions / *error* doc undo sr:new old erased entity owner paintable)
+(defun sr:style-change (axis model scheme dimensions / *error* doc undo sr:new old erased entity owner paintable
+                                                          old-width)
   (defun *error* (msg)
     (foreach entity sr:new (if (entget entity) (entdel entity)))
     (foreach entity erased (if (not (entget entity)) (entdel entity)))
@@ -4362,12 +4665,20 @@ Could not save the corridor data on alignment "
   (cond
     ((not (vl-every 'sr:writable-p old))
      (princ "\nUnlock the Smart Road fill and marking layers first."))
+    ((and (not scheme) (srj:ramp-links owner))
+     (princ "\nUse Junction Layout > RampClear before clearing a linked road's appearance."))
+    ((and scheme (not (srj:ramp-editable-p axis model))) nil)
     ((and scheme (not (setq paintable (sr:paintable-spans axis model owner))))
      (princ "\nAppearance needs complete corridor boundaries. Rebuild or repair the affected edges first."))
     (T
      (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
      (setq undo (sr:begin-undo doc))
-     (if scheme (sr:style-render axis paintable owner scheme dimensions))
+     (if scheme
+       (progn
+         (setq old-width (car (sr:style-dimensions (car old))))
+         (if (not (equal old-width (car dimensions) 1e-9))
+           (setq old (append (srj:ramp-update-tapers owner (car dimensions)) old)))
+         (sr:style-render axis paintable owner scheme dimensions)))
      (foreach entity old
        (if (entdel entity) (setq erased (cons entity erased)) (exit)))
      (if undo (vla-EndUndoMark doc))
@@ -4385,6 +4696,475 @@ Could not save the corridor data on alignment "
 (defun sr:pick-corridor (/ hit)
   (if (setq hit (entsel "\nSelect a corridor alignment, edge or painted surface: "))
     (sr:corridor-source (car hit)))
+)
+
+;; Ramp transitions are independent of corridor edges and their normal styling.
+;; Each generated entity carries the two source handles and the same stations.
+(defun srj:ramp-data (entity)
+  (cdadr (assoc -3 (entget entity '("SR-RAMP"))))
+)
+
+(defun srj:ramp-records (/ selection index entity records)
+  (if (and (tblsearch "APPID" "SR-RAMP")
+           (setq selection (ssget "_X" '((410 . "Model") (-3 ("SR-RAMP"))))))
+    (progn
+      (setq index 0.0)
+      (repeat (sslength selection)
+        (setq entity (ssname selection index) index (1+ index)
+              records (cons (cons entity (srj:ramp-data entity)) records)))))
+  records
+)
+
+(defun srj:ramp-values (code data)
+  (mapcar 'cdr (vl-remove-if-not '(lambda (item) (= (car item) code)) data))
+)
+
+(defun srj:ramp-pair (data)
+  (srj:ramp-values 1005 data)
+)
+
+(defun srj:ramp-links (owner)
+  (if owner
+    (vl-remove-if-not '(lambda (record) (member owner (srj:ramp-pair (cdr record)))) (srj:ramp-records)))
+)
+
+(defun srj:ramp-front-marks (owner / record entity marks)
+  (foreach record (srj:ramp-links owner)
+    (setq entity (car record))
+    (if (equal "SR-RAMP-MARK" (strcase (cdr (assoc 8 (entget entity)))))
+      (progn
+        (if (null marks) (setq marks (ssadd)))
+        (ssadd entity marks))))
+  (if marks (vl-cmdf "_.DRAWORDER" marks "" "_Front"))
+)
+
+(defun srj:ramp-current-p (data / pair signatures main ramp)
+  (setq pair (srj:ramp-pair data) signatures (srj:ramp-values 1000 data))
+  (and (= 2 (length pair)) (= 3 (length signatures))
+       (setq main (handent (car pair)))
+       (setq ramp (handent (cadr pair)))
+       (entget main) (entget ramp)
+       (equal (cadr signatures) (sr:axis-signature main))
+       (equal (caddr signatures) (sr:axis-signature ramp)))
+)
+
+(defun srj:ramp-masks (owner / record data side stations masks existing range)
+  (foreach record (srj:ramp-links owner)
+    (setq data (cdr record))
+    (if (and (equal owner (car (srj:ramp-pair data)))
+             (setq side (cdr (assoc 1070 data))
+                   stations (srj:ramp-values 1040 data))
+             (= 3 (length stations)))
+      (progn
+        (setq existing (assoc side masks)
+              range (list (min (car stations) (cadr stations)) (max (car stations) (cadr stations))))
+        (if (not (member range (cdr existing)))
+          (setq masks (cons (cons side (cons range (cdr existing))) (vl-remove existing masks)))))))
+  masks
+)
+
+(defun srj:ramp-editable-p (axis proposed-model / links record)
+  (foreach record (srj:ramp-links (cdr (assoc 5 (entget axis))))
+    (if (not (member (cdr record) links)) (setq links (cons (cdr record) links))))
+  (cond
+    ((null links) T)
+    ((and (equal proposed-model (sr:model axis))
+          (vl-every 'srj:ramp-current-p links)) T)
+    (T (princ "\nUse Junction Layout > RampClear before changing a linked ramp or main road.") nil))
+)
+
+(defun srj:ramp-axis (axis / data first last length direction tolerance)
+  (setq data (entget axis))
+  (if (and (or (equal "LINE" (cdr (assoc 0 data))) (and (equal "LWPOLYLINE" (cdr (assoc 0 data))) (srj:straight-poly-p data)))
+           (droad:planar-center-p axis)
+           (not (vlax-curve-isClosed axis))
+           (setq first (vlax-curve-getStartPoint axis)
+                 last (vlax-curve-getEndPoint axis)
+                 length (distance first last))
+           (> length (sr:tol 1e-6))
+           (equal length (sr:length axis) (setq tolerance (sr:tol 1e-7)))
+           (setq direction (droad:unit-vec (mapcar '- last first)))
+           (vl-every '(lambda (point)
+                        (<= (abs (srj:cross direction (mapcar '- point first))) tolerance))
+                     (srj:points data)))
+    (list first direction length))
+)
+
+(defun srj:ramp-select (prompt / hit axis model frame owner edges)
+  (if (setq hit (entsel prompt))
+    (cond
+      ((and (setq axis (sr:corridor-source (car hit)))
+            (setq model (sr:model axis))
+            (sr:model-valid-p model)
+            (null (cadr model))
+            (equal "Model" (cdr (assoc 410 (entget axis))))
+            (setq frame (srj:ramp-axis axis)
+                  owner (cdr (assoc 5 (entget axis)))
+                  edges (sr:old-edges owner))
+            (not (vl-some '(lambda (edge) (assoc -3 (entget edge '("SR-JUNCTION-EDIT")))) edges))
+            (sr:paintable-spans axis model owner))
+       (list axis owner (car model) frame (sr:station-at-pick axis (cadr hit))))
+      (T (princ "\nPick a straight Smart Road corridor with a constant section and intact, untrimmed edges.") nil)))
+)
+
+;; Coordinates increase along each stored alignment. RAMP-DIR points from its
+;; attached end toward the separated ramp. Taper and gore use the actual lane edges.
+(defun srj:ramp-layout (main direction length profile taper joint ramp-dir widths gore tolerance
+                       / side main-side edge-width left right near far ramp-out tail nose-station tail-station
+                         start projected-nose projected-tail flow tol gap tip-gap)
+  (setq side (if (< (srj:cross direction (mapcar '- joint main)) 0.0) -1 1)
+        main-side (nth (if (= side 1) 0 1) profile)
+        edge-width (* side (apply '+ (cons 0.0 (mapcar 'cadr main-side))))
+        left (sr:local joint ramp-dir 0.0 (car widths))
+        right (sr:local joint ramp-dir 0.0 (- (cadr widths)))
+        near (if (< (* side (srj:cross direction (mapcar '- left right))) 0.0) left right)
+        far (if (equal near left) right left)
+        ramp-out (droad:unit-vec (mapcar '- far near))
+        nose-station (srj:dot (mapcar '- near main) direction)
+        tail (mapcar '+ near (srj:scaled ramp-dir gore))
+        tail-station (srj:dot (mapcar '- tail main) direction)
+        gap (- (* side (srj:cross direction (mapcar '- near main))) (abs edge-width))
+        tip-gap (- (* side (srj:cross direction (mapcar '- tail main))) (abs edge-width))
+        flow (if (> nose-station taper) 1 -1)
+        tol (sr:tol 1e-6))
+  (if (and main-side (vl-every '(lambda (band) (equal "Lane" (car band))) main-side)
+           (>= taper 0.0) (<= taper length)
+           (>= nose-station 0.0) (<= nose-station length)
+           (>= tail-station 0.0) (<= tail-station length)
+           (>= gap (- tol)) (<= gap tolerance) (> tip-gap (+ gap tol))
+           (> (* flow (- tail-station nose-station)) tol)
+           (> (* flow (- (srj:dot (mapcar '- far main) direction) taper)) tol))
+    (progn
+      (setq start (sr:local main direction taper edge-width)
+            projected-nose (sr:local main direction nose-station edge-width)
+            projected-tail (sr:local main direction tail-station edge-width))
+      (if (<= gap tol) (setq near projected-nose))
+      ;; Coincident vertices are removed by the hatch writer.
+      (list (cons 'side side) (cons 'stations (list taper nose-station tail-station))
+            (cons 'taper (list start projected-nose near far))
+            (cons 'gore (list projected-nose projected-tail tail near))
+            (cons 'edge (list start far))
+            (cons 'main-direction (srj:scaled direction flow))
+            (cons 'main-outward (sr:local '(0.0 0.0 0.0) direction 0.0 side))
+            (cons 'ramp-direction ramp-dir)
+            (cons 'ramp-reach gore)
+            (cons 'ramp-outward ramp-out)
+            (cons 'lane-widths (list (cadr (last main-side)) (+ (car widths) (cadr widths))))
+            (cons 'triangle (list (sr:interpolate near projected-nose 0.5) projected-tail tail)))))
+)
+
+;; Shrink about the incenter so strokes of the requested width stay inside.
+(defun srj:ramp-inset (points clearance / a b c p q r perimeter radius center)
+  (setq a (car points) b (cadr points) c (caddr points)
+        p (distance b c) q (distance a c) r (distance a b)
+        perimeter (+ p q r))
+  (if (> perimeter 0.0)
+    (progn
+      (setq radius (/ (abs (sr:cross-product a b c)) perimeter))
+      (if (> radius clearance)
+        (progn
+          (setq center (mapcar '+ a (srj:scaled (mapcar '- b a) (/ q perimeter))
+                                    (srj:scaled (mapcar '- c a) (/ r perimeter))))
+          (mapcar '(lambda (point) (sr:interpolate point center (/ clearance radius))) points)))))
+)
+
+;; Chevron apexes point toward the nose. Each pair lies inside the triangle.
+;; The caller controls stroke width and orientation relative to traffic.
+(defun srj:ramp-chevrons (nose main-tip ramp-tip spacing
+                         / midpoint length main-side ramp-side step index ratio apex lines)
+  (setq midpoint (sr:interpolate main-tip ramp-tip 0.5)
+        length (distance nose midpoint)
+        main-side (mapcar '- main-tip nose)
+        ramp-side (mapcar '- ramp-tip nose))
+  (if (and (> length 1e-8)
+           (> (distance nose main-tip) 1e-8)
+           (> (distance nose ramp-tip) 1e-8)
+           (< (abs (srj:dot (droad:unit-vec main-side) (droad:unit-vec ramp-side)))
+              (- 1.0 1e-12))
+           (>= spacing (/ length 500.0)))
+    (progn
+      (setq step (/ (float spacing) length) index 1)
+      (while (< (setq ratio (* index step)) (- 1.0 1e-10))
+        (setq apex (sr:interpolate nose midpoint (- ratio (* 0.5 step)))
+              lines (cons (list apex (sr:interpolate nose ramp-tip ratio))
+                          (cons (list (sr:interpolate nose main-tip ratio) apex) lines))
+              index (1+ index)))
+      (reverse lines)))
+)
+
+(defun srj:ramp-style (axis / owner model current spans)
+  (setq owner (cdr (assoc 5 (entget axis))) model (sr:model axis) current (car (sr:style-owned owner)))
+  (if (and (sr:model-valid-p model) (srj:ramp-editable-p axis model)
+           (setq spans (sr:paintable-spans axis model owner)))
+    (list axis spans owner (if current (sr:style-scheme current) "NoCenter") (sr:style-dimensions current)))
+)
+
+(defun srj:ramp-render (plan width tag / sr:owner sr:previewing sr:appearance-owner sr:appearance-hatches sr:appearance-lines
+                                             fill marks taper-width line entity)
+  (setq fill (sr:style-layer "SR-FILL-ASPHALT" '(57 61 65))
+        marks (sr:style-layer "SR-RAMP-MARK" '(248 247 240))
+        taper-width (cdr (assoc 'taper-mark-width plan)))
+  (if (not (and (sr:style-solid (cdr (assoc 'taper plan)) fill)
+                (sr:style-solid (cdr (assoc 'gore plan)) fill)))
+    (progn (princ "\nThe ramp pavement could not be created.") (exit)))
+  (sr:poly (cdr (assoc 'edge plan)) nil (sr:layer "SR-RAMP-EDGE" 3))
+  (foreach line (cdr (assoc 'markings plan))
+    (sr:style-line (mapcar '(lambda (point) (cons point 0.0)) line)
+      (if taper-width taper-width width) marks nil nil)
+    (setq taper-width nil))
+  (foreach entity sr:new
+    (if (not (entmod (append (entget entity) (list (list -3 tag))))) (exit)))
+)
+
+(defun srj:ramp-commit (pair records plan width tag / *error* sr:new erased entity doc undo
+                                                     axis owner old styles style affected repainted)
+  (defun *error* (msg)
+    (foreach entity sr:new (if (entget entity) (entdel entity)))
+    (foreach entity erased (if (not (entget entity)) (entdel entity)))
+    (if undo (vla-EndUndoMark doc))
+    (if (and msg (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*BREAK*")))
+      (princ (strcat "\nSmart Road: " msg)))
+    (princ))
+  (setq affected (mapcar 'car records))
+  (foreach owner pair
+    (if (setq axis (handent owner))
+      (progn
+        (setq style (sr:style-owned owner) old (append style old))
+        (if (or plan style) (setq styles (cons axis styles))))))
+  (if (not (vl-every 'sr:writable-p (append affected old)))
+    (progn (princ "\nUnlock existing ramp, fill and marking layers before applying the change.") (exit)))
+  (if (= 0 (getvar "FILLMODE"))
+    (progn (princ "\nSet FILLMODE to 1 and REGEN before painting.") (exit)))
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) undo (sr:begin-undo doc))
+  (if plan
+    (progn
+      (if (and (not (tblsearch "APPID" "SR-RAMP")) (not (regapp "SR-RAMP"))) (exit))
+      (srj:ramp-render plan width tag)))
+  (foreach entity affected
+    (if (entdel entity) (setq erased (cons entity erased)) (exit)))
+  (foreach axis styles
+    (if (setq style (srj:ramp-style axis))
+      (progn (apply 'sr:style-render style) (setq repainted (cons (caddr style) repainted)))
+      (if plan (exit)
+        (princ "\nRebuild or repair the road to repaint its restored edge marking."))))
+  ;; Erase only paint successfully regenerated, preserving other paint on a stale Clear.
+  (foreach entity old
+    (if (member (cdr (assoc 1005 (cdadr (assoc -3 (entget entity '("SR-ROAD-STYLE"))))))
+                repainted)
+      (if (entdel entity) (setq erased (cons entity erased)) (exit))))
+  (if undo (vla-EndUndoMark doc))
+  (setq undo nil sr:new nil erased nil)
+  T
+)
+
+(defun srj:ramp-conflict-p (pair side stations records / a)
+  (setq a (list (apply 'min stations) (apply 'max stations)))
+  (vl-some
+    '(lambda (record / other data b)
+       (setq data (cdr record) other (srj:ramp-pair data) b (srj:ramp-values 1040 data))
+       (and (not (equal pair other))
+            (or (member (cadr pair) other) (equal (car pair) (cadr other))
+                (and (equal (car pair) (car other)) (= side (cdr (assoc 1070 data)))
+                     (= 3 (length b)) (sr:ranges-overlap-p a (list (apply 'min b) (apply 'max b)))))))
+    records)
+)
+
+(defun srj:ramp-preview (plan / path line)
+  (foreach path (list (cdr (assoc 'taper plan)) (cdr (assoc 'gore plan)))
+    (sr:preview-path (append path (list (car path))) 3))
+  (sr:preview-path (list (car (cdr (assoc 'taper plan))) (car (cdr (assoc 'gore plan)))) 6)
+  (foreach line (cdr (assoc 'markings plan)) (sr:preview-path line 7))
+)
+
+;; Join the inset taper stripe to the existing main and ramp stripe centerlines.
+;; The gore markings are inset independently because they never cross a seam.
+(defun srj:ramp-edge-marking (plan width ramp-width / edge widths main-dir main-out ramp-dir ramp-out
+                              taper-dir taper-out start finish main-mark ramp-mark join-a join-b tolerance miter-limit taper-width)
+  (setq widths (cdr (assoc 'lane-widths plan)))
+  (if (and (<= width (car widths)) (<= ramp-width (cadr widths)))
+    (progn
+      (setq edge (cdr (assoc 'edge plan))
+            main-dir (cdr (assoc 'main-direction plan)) main-out (cdr (assoc 'main-outward plan))
+            ramp-dir (cdr (assoc 'ramp-direction plan)) ramp-out (cdr (assoc 'ramp-outward plan))
+            taper-dir (droad:unit-vec (mapcar '- (cadr edge) (car edge)))
+            taper-out (sr:local '(0.0 0.0 0.0) taper-dir 0.0 (if (< (srj:cross taper-dir main-out) 0.0) -1.0 1.0))
+            taper-width (min width ramp-width)
+            start (mapcar '- (car edge) (srj:scaled taper-out (* 0.5 taper-width)))
+            finish (mapcar '- (cadr edge) (srj:scaled taper-out (* 0.5 taper-width)))
+            main-mark (mapcar '- (car edge) (srj:scaled main-out (* 0.5 width)))
+            ramp-mark (mapcar '- (cadr edge) (srj:scaled ramp-out (* 0.5 ramp-width)))
+            join-a (srj:intersection start finish main-mark (mapcar '+ main-mark main-dir))
+            join-b (srj:intersection start finish ramp-mark (mapcar '+ ramp-mark ramp-dir))
+            tolerance (sr:tol 1e-8)
+            miter-limit (min (* 2.0 (max width ramp-width)) (* 0.25 (distance start finish))))
+      ;; Long support-line intersections near parallel joins are replaced by a short bevel.
+      (if (or (null join-a) (> (distance join-a main-mark) miter-limit)
+              (< (srj:dot (mapcar '- join-a main-mark) main-dir) 0.0))
+        (setq join-a start))
+      (cond
+        ((or (null join-b) (> (distance join-b ramp-mark)
+                              (min miter-limit (cdr (assoc 'ramp-reach plan)))))
+         (setq join-b finish))
+        ((>= (srj:dot (mapcar '- join-b ramp-mark) ramp-dir) 0.0) (setq ramp-mark join-b)))
+      (if (> (srj:dot (mapcar '- join-b join-a) taper-dir) tolerance)
+        (droad:dedupe-pts (list main-mark join-a join-b ramp-mark) tolerance))))
+)
+
+;; Recover the taper's fixed edge and orientation from the saved layout.
+;; Older ramp layouts already record those references and stations.
+(defun srj:ramp-saved-taper (main ramp edge data / main-frame ramp-frame points far ramp-at travel normal side
+                                                   stations main-model ramp-model main-width projection start-at end-at)
+  (if (and (setq main-frame (srj:ramp-axis main))
+           (setq ramp-frame (srj:ramp-axis ramp))
+           (setq points (srj:points (entget edge)))
+           (= 2 (length points))
+           (setq side (cdr (assoc 1070 data)) stations (srj:ramp-values 1040 data))
+           (= 3 (length stations))
+           (setq start-at (sr:station-at-wcs main (car points)))
+           (setq end-at (sr:station-at-wcs main (cadr points)))
+           (sr:model-valid-p (setq main-model (sr:model main)))
+           (sr:model-valid-p (setq ramp-model (sr:model ramp))))
+    (progn
+      (if (< (abs (- end-at (car stations))) (abs (- start-at (car stations))))
+        (setq points (reverse points)))
+      (setq far (cadr points) ramp-at (sr:station-at-wcs ramp far))
+      (if ramp-at
+        (progn
+          (setq travel (srj:scaled (cadr ramp-frame) (if (> ramp-at (* 0.5 (caddr ramp-frame))) -1.0 1.0))
+                normal (sr:local '(0.0 0.0 0.0) (cadr main-frame) 0.0 side)
+                main-width (cadr (last (nth (if (= side 1) 0 1) (car main-model))))
+                projection (abs (srj:dot travel (cadr main-frame))))
+          (if (and main-width (> projection 1e-10))
+            (list (cons 'edge points)
+                  (cons 'main-direction (srj:scaled (cadr main-frame) (if (< (car stations) (cadr stations)) 1.0 -1.0)))
+                  (cons 'main-outward normal)
+                  (cons 'ramp-direction travel)
+                  (cons 'ramp-reach (/ (abs (- (caddr stations) (cadr stations))) projection))
+                  (cons 'ramp-outward (sr:local '(0.0 0.0 0.0) travel 0.0
+                                        (if (< (srj:cross travel normal) 0.0) -1.0 1.0)))
+                  (cons 'lane-widths (list main-width (apply '+ (mapcar 'cadr (apply 'append (car ramp-model))))))))))))
+)
+
+(defun srj:ramp-taper-mark-p (entity main stations / flow nose)
+  (setq flow (if (< (car stations) (cadr stations)) 1.0 -1.0) nose (cadr stations))
+  (and (equal "SR-RAMP-MARK" (strcase (cdr (assoc 8 (entget entity)))))
+       (vl-some '(lambda (point / station)
+                   (setq station (sr:station-at-wcs main point))
+                   (and station (> (* flow (- nose station)) (sr:tol 1e-6))))
+         (list (vlax-curve-getStartPoint entity) (vlax-curve-getEndPoint entity))))
+)
+
+(defun srj:ramp-update-tapers (owner width / record records pairs pair members raw data main ramp sr:appearance-owner
+                                            sr:appearance-lines plan stripe scale main-width ramp-width stations entity old)
+  (setq records (srj:ramp-links owner) scale (sr:unit-scale))
+  (foreach record records
+    (setq pair (srj:ramp-pair (cdr record)))
+    (if (not (member pair pairs)) (setq pairs (cons pair pairs))))
+  (foreach pair pairs
+    (setq members (vl-remove-if-not '(lambda (record) (equal pair (srj:ramp-pair (cdr record)))) records)
+          raw (vl-some '(lambda (record)
+                         (if (equal "SR-RAMP-EDGE" (strcase (cdr (assoc 8 (entget (car record)))))) record)) members)
+          main (handent (car pair)) ramp (handent (cadr pair)))
+    (if (not (and raw main ramp (setq data (cdr raw) plan (srj:ramp-saved-taper main ramp (car raw) data))))
+      (progn (princ "\nThe linked taper cannot be refreshed. Reapply Diverge or Merge to restore its edge.") (exit)))
+    (setq main-width (* scale (if (equal owner (car pair)) width (car (sr:style-dimensions (car (sr:style-owned (car pair)))))))
+          ramp-width (* scale (if (equal owner (cadr pair)) width (car (sr:style-dimensions (car (sr:style-owned (cadr pair)))))))
+          stations (srj:ramp-values 1040 data))
+    (foreach record members
+      (setq entity (car record))
+      (if (srj:ramp-taper-mark-p entity main stations) (setq old (cons entity old))))
+    (if (setq stripe (srj:ramp-edge-marking plan main-width ramp-width))
+      (progn
+        (setq entity (sr:style-line (mapcar '(lambda (point) (cons point 0.0)) stripe)
+                        (min main-width ramp-width) (sr:style-layer "SR-RAMP-MARK" '(248 247 240)) nil nil))
+        (if (not (entmod (append (entget entity) (list (list -3 (cons "SR-RAMP" data)))))) (exit)))
+      (princ "\nThe outside stripe does not fit in the taper at this width.")))
+  old
+)
+
+(defun srj:ramp-markings (plan width ramp-width spacing / edge triangle chevrons)
+  (setq edge (srj:ramp-edge-marking plan width ramp-width))
+  (if (and (> spacing 0.0)
+           (setq triangle (srj:ramp-inset (cdr (assoc 'triangle plan)) (* 0.5 width))))
+    (setq chevrons (apply 'srj:ramp-chevrons (append triangle (list spacing)))))
+  (if (not edge)
+    (princ "\nThe outside stripe does not fit in the taper at this width."))
+  (if (and (> spacing 0.0) (null chevrons))
+    (princ "\nNo chevrons fit at this spacing and stripe width. Preview shows the unstriped gore."))
+  (cons (cons 'markings (if edge (cons edge chevrons) chevrons))
+        (cons (cons 'taper-mark-width (if edge (min width ramp-width))) plan))
+)
+
+(defun srj:ramp-tag (mode main ramp side stations)
+  (append (list "SR-RAMP" (cons 1005 (cdr (assoc 5 (entget main))))
+                          (cons 1005 (cdr (assoc 5 (entget ramp))))
+                          (cons 1000 mode) (cons 1000 (sr:axis-signature main))
+                          (cons 1000 (sr:axis-signature ramp)) (cons 1070 side))
+          (mapcar '(lambda (station) (cons 1040 (float station))) stations))
+)
+
+(defun srj:ramp-command (mode / *error* main ramp ma ra mp rp pick taper gore joint
+                                      widths rlen backwards direction plan stations side pair records old
+                                      painted width ramp-width spacing tag)
+  (defun *error* (msg)
+    (redraw)
+    (if (and msg (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*BREAK*")))
+      (princ (strcat "\nSmart Road: " msg)))
+    (princ))
+  (cond
+    ((/= 0 (logand 2 (getvar "UNDOCTL"))) (princ "\nEnable UNDO (All) first."))
+    ((equal mode "RampClear")
+     (if (and (setq pick (entsel "\nSelect ramp pavement, taper edge or a gore marking to remove the ramp layout: "))
+              (setq pair (srj:ramp-pair (srj:ramp-data (car pick)))))
+       (progn
+         (setq old (vl-remove-if-not '(lambda (record) (equal pair (srj:ramp-pair (cdr record)))) (srj:ramp-records)))
+         (if (srj:ramp-commit pair old nil nil nil) (princ "\nRamp layout removed.")))))
+    ((and (setq main (srj:ramp-select "\nSelect the main-road corridor: "))
+          (setq ramp (srj:ramp-select "\nSelect the one-lane ramp corridor near its end at the gore nose: ")))
+     (setq ma (car main) ra (car ramp) mp (nth 3 main) rp (nth 3 ramp)
+           pair (list (cadr main) (cadr ramp)) rlen (caddr rp)
+           backwards (> (nth 4 ramp) (* 0.5 rlen))
+           joint (if backwards (vlax-curve-getEndPoint ra) (car rp))
+           direction (srj:scaled (cadr rp) (if backwards -1.0 1.0))
+           widths (list (sr:side-width (caddr ramp) 0) (sr:side-width (caddr ramp) 1)))
+     (cond
+       ((or (eq ma ra) (not (equal (caddr (car mp)) (caddr joint) (sr:tol 1e-7))))
+        (princ "\nUse different roads at the same elevation."))
+       ((not (equal (mapcar 'car (append (car (caddr ramp)) (cadr (caddr ramp)))) '("Lane")))
+        (princ "\nThe ramp section must contain one Lane band, on either side."))
+       ((and (setq pick (getpoint (if (equal mode "Diverge")
+                                   "\nPick the start of the exit taper on the main road: "
+                                   "\nPick the end of the merge taper on the main road: "))
+                   taper (sr:station-at-pick ma pick))
+             (setq pick (getpoint "\nPick the end of the painted gore on the separated ramp: ")
+                   gore (sr:station-at-pick ra pick)))
+        (if (setq plan (srj:ramp-layout (car mp) (cadr mp) (caddr mp) (caddr main) taper joint direction
+                          (if backwards (reverse widths) widths) (if backwards (- rlen gore) gore)
+                          (sr:default 'centerline-tolerance)))
+          (progn
+            (setq stations (cdr (assoc 'stations plan)) side (cdr (assoc 'side plan))
+                  records (srj:ramp-records)
+                  old (vl-remove-if-not '(lambda (record) (equal pair (srj:ramp-pair (cdr record)))) records))
+            (if (srj:ramp-conflict-p pair side stations records)
+              (princ "\nThis area or ramp is already linked to a different ramp layout. Use RampClear first.")
+              (progn
+                (setq painted (car (sr:style-owned (car pair)))
+                      width (* (car (sr:style-dimensions painted)) (sr:unit-scale))
+                      ramp-width (* (car (sr:style-dimensions (car (sr:style-owned (cadr pair))))) (sr:unit-scale))
+                      spacing (sr:number "Gore chevron spacing (0 skips chevrons)" 0.0 T))
+                (setq plan (srj:ramp-markings plan width ramp-width spacing)
+                      tag (srj:ramp-tag mode ma ra side stations))
+                (srj:ramp-preview plan)
+                (princ (strcat "\nPurple shows the main-road edge stripe interruption, stations "
+                               (sr:length-summary (apply 'min (list (car stations) (cadr stations)))) " to "
+                               (sr:length-summary (apply 'max (list (car stations) (cadr stations)))) "."))
+                (initget "Build Cancel")
+                (setq pick (getkword "\nRamp layout [Build/Cancel] <Cancel>: "))
+                (redraw)
+                (if (and (equal pick "Build") (srj:ramp-commit pair old plan width tag))
+                  (princ (strcat "\n" mode " ramp pavement and markings built."))))))
+          (princ "\nThe ramp's near edge must meet the main-road lane edge at the nose and lead away. Check taper and gore picks."))))))
+  (princ)
 )
 
 (defun c:SRSTYLE (/ axis model mode current dimensions)
@@ -4413,26 +5193,300 @@ Could not save the corridor data on alignment "
   (princ)
 )
 
-;; Keep the same corner offsets in the sketch and on the resulting polyline.
-(defun sr:draft-frames (points / a b frames direction)
-  (while (and (cdr points)
-              (setq b (droad:unit-vec (mapcar '- (cadr points) (car points))))
-              (setq direction (sr:offset-direction a b)))
-    (setq frames (cons (list (car points) direction) frames)
-          a b points (cdr points)))
-  (if (not (cdr points))
-    (reverse (cons (list (car points) (sr:offset-direction a nil)) frames)))
+;; A draft segment holds its WCS endpoints, endpoint tangents and signed bulge.
+(defun sr:draft-segment (start finish tangent / chord along turn end-tangent bulge)
+  (setq chord (droad:unit-vec (mapcar '- finish start)))
+  (if tangent
+    (progn
+      (setq along (srj:dot tangent chord) turn (srj:cross tangent chord))
+      ;; The endpoint must be within the forward half-plane (up to a semicircle).
+      (if (>= along -1e-10)
+        (progn
+          (setq bulge (/ turn (+ 1.0 (max 0.0 along)))
+                end-tangent (droad:unit-vec (mapcar '- (srj:scaled chord (* 2.0 along)) tangent)))
+          (if (< (abs bulge) 1e-8)
+            (list start finish chord chord 0.0)
+            (list start finish tangent end-tangent bulge)))))
+    (list start finish chord chord 0.0))
 )
 
-(defun sr:road-sketch-preview (points profile scheme dimensions / sr:preview-frames edge)
-  (sr:preview-path points 3)
-  (if (and (cdr points) (setq sr:preview-frames (sr:draft-frames points)))
+(defun sr:draft-radius (segment / bulge)
+  (setq bulge (abs (nth 4 segment)))
+  (if (> bulge 0.0)
+    (/ (* (distance (car segment) (cadr segment)) (+ 1.0 (* bulge bulge)))
+       (* 4.0 bulge)))
+)
+
+(defun sr:draft-vertices (segments)
+  (append
+    (mapcar '(lambda (segment) (cons (car segment) (nth 4 segment))) segments)
+    (list (cons (cadr (last segments)) 0.0)))
+)
+
+(defun sr:draft-arc-frame (start tangent normal signed-radius angle / along across)
+  (setq along (sin angle) across (sin (* 0.5 angle)))
+  (list (mapcar '+ start (srj:scaled tangent (* signed-radius along))
+                        (srj:scaled normal (* 2.0 signed-radius across across)))
+        (mapcar '+ (srj:scaled normal (cos angle)) (srj:scaled tangent (- along))))
+)
+
+;; Aim along the chord from START. Its angle is half the signed arc sweep.
+;; Pointing past the normal on either side stops at a semicircle.
+(defun sr:draft-radius-segment (start aim tangent radius / chord across sweep frame normal quarter)
+  (setq chord (mapcar '- aim start) across (srj:cross tangent chord))
+  (if (/= across 0.0)
+    (setq sweep (* 2.0 (atan across (max 0.0 (srj:dot tangent chord))))))
+  (if (and sweep (> (abs sweep) 4e-8))
+    (progn
+      (setq frame (sr:draft-arc-frame start tangent (sr:offset-direction nil tangent)
+                    (if (< sweep 0.0) (- radius) radius) sweep)
+            normal (cadr frame) quarter (* 0.25 sweep))
+      (list start (car frame) tangent (list (cadr normal) (- (car normal)) 0.0)
+            (/ (sin quarter) (cos quarter)))))
+)
+
+(defun sr:draft-arc-frames (segment radius envelope tolerance limit
+                            / start tangent normal sweep signed-radius count slice index angle frames)
+  (setq start (car segment) tangent (caddr segment)
+        normal (sr:offset-direction nil tangent)
+        sweep (* 4.0 (atan (nth 4 segment)))
+        signed-radius (if (< sweep 0.0) (- radius) radius)
+        count 1
+        slice (sin (* 0.25 sweep)))
+  ;; Subdivide by the sagitta of the outermost offset. Cap cursor preview work.
+  (while (and (< count limit) (> (* 2.0 (+ radius envelope) slice slice) tolerance))
+    (setq count (* 2 count) slice (sin (/ sweep (* 4.0 count)))))
+  (setq index 1)
+  (while (< index count)
+    (setq angle (* sweep (/ (float index) count))
+          frames (cons (sr:draft-arc-frame start tangent normal signed-radius angle) frames)
+          index (1+ index)))
+  frames
+)
+
+(defun sr:draft-geometry (segments profile limit / envelope tolerance left right incoming frames problem segment
+                                                  start finish direction radius bulge arc-frames)
+  (setq envelope (sr:profile-envelope profile) tolerance (sr:default 'chord-tolerance)
+        left (sr:side-width profile 0) right (sr:side-width profile 1))
+  (foreach segment segments
+    (setq start (car segment) finish (cadr segment)
+          direction (sr:offset-direction incoming (caddr segment))
+          incoming (cadddr segment)
+          radius (sr:draft-radius segment) bulge (nth 4 segment)
+          arc-frames (if radius (sr:draft-arc-frames segment radius envelope tolerance limit))
+          frames (append arc-frames (cons (list start direction) frames)))
+    (if (null problem)
+      (cond
+        ((null direction)
+         (setq problem (list "The highlighted bend is too sharp for the cross section." (list start finish))))
+        ((and radius (<= radius (+ (if (> bulge 0.0) left right) (sr:tol 1e-8))))
+         (setq problem (list "The highlighted arc is too tight for the inside road width."
+                             (cons start (append (mapcar 'car (reverse arc-frames)) (list finish)))))))))
+  (list (reverse (cons (list finish (sr:offset-direction incoming nil)) frames)) problem)
+)
+
+(defun sr:draft-strip-problem (frames profile / spine previous inner outer edge offset problem left right outline)
+  (setq spine (mapcar 'car frames) previous 0.0 inner spine)
+  (foreach edge (sr:profile-offsets profile)
+    (if (null problem)
+      (progn
+        (setq offset (car edge)
+              inner (if (< (* previous offset) 0.0) spine inner)
+              outer (sr:draft-offset-path frames offset))
+        (if (not (sr:strip-area inner outer (if (> offset 0.0) 1.0 -1.0)))
+          (setq problem (list "The highlighted road boundaries overlap or fold."
+                              (append inner (reverse outer) (list (car inner))))))
+        (if (> offset 0.0) (setq left outer) (setq right outer))
+        (setq previous offset inner outer))))
+  (cond
+    (problem)
+    ((and left right
+          (not (sr:outline-simple-p (setq outline (append left (reverse right))))))
+     (list "The highlighted road outline crosses itself." (append outline (list (car outline))))))
+)
+
+(defun sr:road-sketch-preview (segments profile scheme dimensions verify
+                              / geometry problem sr:preview-frames edge)
+  (setq geometry (sr:draft-geometry segments profile (if verify 4096 128))
+        sr:preview-frames (car geometry)
+        problem (cond
+                  ((cadr geometry))
+                  (verify (sr:draft-strip-problem sr:preview-frames profile))))
+  (sr:preview-path (mapcar 'car sr:preview-frames) (if problem 8 3))
+  (if problem
+    (sr:preview-path (cadr problem) 1)
     (progn
       (foreach edge (sr:profile-offsets profile)
         (sr:preview-path (sr:draft-offset-path sr:preview-frames (car edge)) 3))
       (if scheme
-        (sr:road-style-preview nil (list (list 0.0 0.0 profile nil)) scheme dimensions))
-      T))
+        (sr:road-style-preview nil (list (list 0.0 0.0 profile nil)) scheme dimensions))))
+  problem
+)
+
+;; Sample bulges only for transient graphics. The saved HATCH and edge
+;; markings retain exact arcs for printing and subsequent native CAD editing.
+;; Junction footprint loops are closed implicitly. Each vertex is (point . bulge).
+(defun srj:finish-vertex (origin direction x y bulge)
+  (cons (sr:local origin direction x y) bulge)
+)
+
+(defun srj:template-corner-path (origin direction half stem corner inset quadrant
+                                / sx sy inside tangent corner-bulge points index point vertices)
+  (setq sx (car quadrant) sy (cadr quadrant) inside (- half inset) tangent (+ half corner)
+        corner-bulge (- 1.0 (sqrt 2.0)))
+  (setq points
+    (append
+      (list (list (* sx stem) (* sy inside)))
+      (if (> corner 0.0)
+        (list (list (* sx tangent) (* sy inside)) (list (* sx inside) (* sy tangent)))
+        (list (list (* sx inside) (* sy inside))))
+      (list (list (* sx inside) (* sy stem)))))
+  ;; The four paths run counterclockwise overall; their corner arcs turn clockwise.
+  (if (/= sx sy) (setq points (reverse points)))
+  (setq index 0)
+  (foreach point points
+    (setq vertices
+      (cons (srj:finish-vertex origin direction (car point) (cadr point)
+              (if (and (> corner 0.0) (= index 1)) corner-bulge 0.0))
+            vertices)
+          index (1+ index)))
+  (reverse vertices)
+)
+
+(defun srj:template-paths (kind origin direction half stem corner inset / quadrants bottom paths)
+  (setq quadrants (if (equal kind "Cross") '((1 1) (-1 1) (-1 -1) (1 -1)) '((1 1) (-1 1)))
+        paths (mapcar '(lambda (quad) (srj:template-corner-path origin direction half stem corner inset quad))
+                      quadrants))
+  (if (equal kind "Tee")
+    (progn
+      (setq bottom (- inset half))
+      (append paths (list (list (srj:finish-vertex origin direction (- stem) bottom 0.0)
+                                (srj:finish-vertex origin direction stem bottom 0.0)))))
+    paths)
+)
+
+(defun srj:template-finish (kind origin direction width approach corner stripe-width / half stem stripes)
+  (if (and (member kind '("Tee" "Cross")) (> width 0.0) (> approach 0.0)
+           (>= corner 0.0) (< corner approach))
+    (progn
+      (setq half (* 0.5 width) stem (+ half approach))
+      (if (and (> stripe-width 0.0) (< stripe-width half))
+        (setq stripes (mapcar '(lambda (path) (cons nil path))
+                        (srj:template-paths kind origin direction half stem corner (* 0.5 stripe-width)))))
+      (list (cons 'loops (list (apply 'append (srj:template-paths kind origin direction half stem corner 0.0))))
+            (cons 'stripes stripes))))
+)
+
+(defun srj:roundabout-paths (origin direction radius half stem / reach angle bulge next paths)
+  (setq reach (sqrt (- (* radius radius) (* half half)))
+        angle (/ (- (/ pi 2.0) (* 2.0 (atan half reach))) 4.0)
+        bulge (/ (sin angle) (cos angle)))
+  (repeat 4
+    (setq next (list (- (cadr direction)) (car direction) 0.0)
+          paths (cons
+                  (list (srj:finish-vertex origin direction stem half 0.0)
+                        (srj:finish-vertex origin direction reach half bulge)
+                        (srj:finish-vertex origin next reach (- half) 0.0)
+                        (srj:finish-vertex origin next stem (- half) 0.0))
+                  paths)
+          direction next))
+  (reverse paths)
+)
+
+(defun srj:roundabout-island-loop (origin direction radius / bulge)
+  (setq bulge (- 1.0 (sqrt 2.0)))
+  (list (srj:finish-vertex origin direction radius 0.0 bulge)
+        (srj:finish-vertex origin direction 0.0 (- radius) bulge)
+        (srj:finish-vertex origin direction (- radius) 0.0 bulge)
+        (srj:finish-vertex origin direction 0.0 radius bulge))
+)
+
+(defun srj:roundabout-finish (origin direction radius width opening approach stripe-width / half stem island inset stripes)
+  (if (and (> radius 0.0) (> width 0.0) (> opening 0.0) (> approach 0.0)
+           (sr:roundabout-fits-p radius width opening))
+    (progn
+      (setq half (* 0.5 opening) stem (+ radius approach) island (- radius width) inset (* 0.5 stripe-width))
+      (if (and (> stripe-width 0.0) (< stripe-width half) (< stripe-width (* 0.5 width)))
+        (setq stripes (append (mapcar '(lambda (path) (cons nil path))
+                               (srj:roundabout-paths origin direction (- radius inset) (- half inset) stem))
+                              (list (cons T (srj:roundabout-island-loop origin direction (+ island inset)))))))
+      (list (cons 'loops (list (apply 'append (srj:roundabout-paths origin direction radius half stem))
+                              (srj:roundabout-island-loop origin direction island)))
+            (cons 'stripes stripes))))
+)
+
+(defun srj:turn-lane-finish (origin direction signed-width length approach stripe-width
+                             / width sign end inset rise normal start join-offset join clipped loop stripe)
+  (setq width (abs signed-width) sign (if (> signed-width 0.0) 1.0 -1.0) end (+ approach length))
+  (if (and (> width 0.0) (> length 0.0) (> approach 0.0))
+    (progn
+      (setq loop (list (srj:finish-vertex origin direction 0.0 0.0 0.0)
+                       (srj:finish-vertex origin direction end 0.0 0.0)
+                       (srj:finish-vertex origin direction end signed-width 0.0)
+                       (srj:finish-vertex origin direction approach signed-width 0.0)))
+      ;; Paint only the outside. Keep the junction with a through lane unmarked.
+      (if (and (> stripe-width 0.0) (< stripe-width width))
+        (progn
+          (setq inset (* 0.5 stripe-width)
+                rise (/ width (float approach))
+                normal (sqrt (+ 1.0 (* rise rise)))
+                start (/ (* inset (+ 1.0 normal)) rise)
+                join-offset (/ (* inset (- normal 1.0)) rise)
+                join (+ approach join-offset))
+          (if (> end (+ join join-offset))
+            (setq stripe (list (srj:finish-vertex origin direction start (* sign inset) 0.0)
+                               (srj:finish-vertex origin direction join (* sign (- width inset)) 0.0)
+                               (srj:finish-vertex origin direction end (* sign (- width inset)) 0.0)))
+            (progn
+              ;; An angled stroke must end shy of the approach cap by its X overshoot.
+              (setq clipped (- end (* inset (/ rise normal))))
+              (if (> clipped start)
+                (setq stripe (list (srj:finish-vertex origin direction start (* sign inset) 0.0)
+                                   (srj:finish-vertex origin direction clipped
+                                     (* sign (- (* rise clipped) (* inset normal))) 0.0))))))))
+      (list (cons 'loops (list (if (> sign 0.0) loop (reverse loop))))
+            (cons 'stripes (if stripe (list (cons nil stripe)))))))
+)
+
+(defun srj:finish-preview-points (vertices closed / start finish bulge chord turn tangent segment result frame)
+  (if closed (setq vertices (append vertices (list (car vertices)))))
+  (while (cdr vertices)
+    (setq start (caar vertices) finish (caadr vertices) bulge (cdar vertices)
+          result (cons start result))
+    (if (/= bulge 0.0)
+      (progn
+        (setq chord (droad:unit-vec (mapcar '- finish start))
+              turn (* -2.0 (atan bulge))
+              tangent (sr:local '(0.0 0.0 0.0) chord (cos turn) (sin turn))
+              segment (list start finish tangent nil bulge))
+        (foreach frame (reverse (sr:draft-arc-frames segment (sr:draft-radius segment) 0.0
+                                  (sr:default 'chord-tolerance) 128))
+          (setq result (cons (car frame) result)))))
+    (setq vertices (cdr vertices)))
+  (reverse (cons (caar vertices) result))
+)
+
+(defun srj:finish-preview (plan / loop stripe)
+  (foreach loop (cdr (assoc 'loops plan))
+    (sr:preview-path (srj:finish-preview-points loop T) 3))
+  (foreach stripe (cdr (assoc 'stripes plan))
+    (sr:preview-path (srj:finish-preview-points (cdr stripe) (car stripe)) 7))
+  (if (null (cdr (assoc 'stripes plan)))
+    (princ "\nThe selected width does not fit these edges. The preview shows pavement only."))
+)
+
+(defun srj:finish-write (plan width / stripes stripe fill-layer mark-layer
+                                   sr:appearance-owner sr:appearance-hatches sr:appearance-lines)
+  (if (= 0 (getvar "FILLMODE"))
+    (progn (princ "\nSet FILLMODE to 1 and REGEN before painting.") (exit)))
+  (setq stripes (cdr (assoc 'stripes plan))
+        fill-layer (sr:style-layer "SR-FILL-ASPHALT" '(57 61 65))
+        mark-layer (if stripes (sr:style-layer "SR-JUNCTION-MARK" '(248 247 240)))
+        sr:appearance-lines (if stripes (ssadd)))
+  (sr:style-solid-loops (cdr (assoc 'loops plan)) fill-layer)
+  (foreach stripe stripes
+    (sr:write-style-line (cdr stripe) width mark-layer nil nil (car stripe)))
+  (if sr:appearance-lines (vl-cmdf "_.DRAWORDER" sr:appearance-lines "" "_Front"))
 )
 
 (defun sr:road-style-preview (axis spans sr:appearance-scheme sr:appearance-dimensions
@@ -4441,49 +5495,126 @@ Could not save the corridor data on alignment "
   (sr:style-spans axis spans)
 )
 
-(defun sr:road-sketch (profile scheme dimensions / start current pending event done)
-  (if (setq start (getpoint "\nStart of alignment: "))
-    (progn
-      (setq start (trans start 1 0) pending (list start))
-      (princ "\nClick to add straight segments. Enter finishes, Backspace removes the last point.")
-      (while (not done)
-        (setq event (grread T 15 0))
-        (cond
-          ((member (car event) '(3 5))
-           (setq current (trans (cadr event) 1 0)
-                 current (list (car current) (cadr current) (caddr start)))
-           (redraw)
-           (if (> (distance current (car pending)) 1e-6)
-             (progn
-               (setq current (cons current pending))
-               (if (= 3 (car event)) (setq pending current)))
-             (setq current pending))
-           (sr:road-sketch-preview (reverse current) profile scheme dimensions))
-          ((and (= 2 (car event)) (member (cadr event) '(13 32))) (setq done T))
-          ((equal event '(2 27)) (setq pending nil done T))
-          ((and (equal event '(2 8)) (cdr pending))
-           (setq pending (cdr pending))
-           (redraw)
-           (sr:road-sketch-preview (reverse pending) profile scheme dimensions))))
-      (redraw)
-      (if (cdr pending) (reverse pending))))
+(defun sr:draft-snap-modes (mask / item modes)
+  (if (= 0 (logand mask 16384))
+    (foreach item '((1 . "_end") (2 . "_mid") (4 . "_cen") (8 . "_nod")
+                    (16 . "_qua") (32 . "_int") (64 . "_ins") (2048 . "_app"))
+      (if (/= 0 (logand mask (car item)))
+        (setq modes (if modes (strcat modes "," (cdr item)) (cdr item))))))
+  modes
 )
 
-(defun sr:create-road-profile (dedicated / active keyword default choice)
-  (if (setq active (sr:quick-profile))
+(defun sr:draft-point (point elevation / mask modes snapped)
+  (setq mask (getvar "OSMODE")
+        modes (sr:draft-snap-modes mask)
+        snapped (cond
+                  ((if modes (osnap point modes)))
+                  ((= 512 (logand mask (+ 16384 512))) (osnap point "_nea")))
+        point (trans (if snapped snapped point) 1 0))
+  (list (car point) (cadr point) elevation)
+)
+
+(defun sr:road-sketch (profile scheme dimensions
+                        / start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
+  (if (setq start (getpoint "\nStart of alignment: "))
     (progn
-      (setq keyword (if dedicated "Active" "Last")
-            default (if dedicated keyword "Configure"))
-      (if dedicated
+      (setq start (trans start 1 0) end start tolerance (max 1e-6 (sr:tol 1e-6)))
+      (princ "\nClick to add segments. [A]rc/[L]ine, [P]rofile, Backspace to remove, Enter to review, Esc to cancel.")
+      (while (not done)
+        (setq event (grread T 15 0) key (cadr event))
+        (cond
+          ((member (car event) '(3 5))
+           (setq current (sr:draft-point key (caddr start))
+                 moving (> (distance end current) tolerance)
+                 tangent (if arc (cadddr (car pending)))
+                 segment (if moving
+                           (if radius
+                             (sr:draft-radius-segment end current tangent radius)
+                             (sr:draft-segment end current tangent))))
+           (if (and segment radius (<= (distance end (cadr segment)) tolerance))
+             (setq segment nil))
+           (setq shown (if segment (cons segment pending) pending))
+           (redraw)
+           (setq problem (if shown (sr:road-sketch-preview (reverse shown) profile scheme dimensions nil)))
+           (cond
+             ((and arc moving (not segment))
+              (sr:preview-path (list end current) 1)
+              (if (= 3 (car event))
+                (princ (if radius
+                         "\nAim to either side of the starting tangent to set an arc sweep."
+                         "\nPick an arc endpoint ahead of the starting tangent (up to a semicircle)."))))
+             ((and segment (= 3 (car event)))
+              (if (and radius problem)
+                (princ (strcat "\n" (car problem) " Pick the other side or press R to change the radius."))
+                (setq pending shown end (cadr segment))))))
+          ((= 2 (car event))
+           (cond
+             ((member key '(13 32))
+              (redraw)
+              (if (null pending)
+                (princ "\nAdd at least one segment before reviewing the road.")
+                (if (setq problem (sr:road-sketch-preview (reverse pending) profile scheme dimensions T))
+                  (princ (strcat "\n" (car problem) " Press P to revise the cross section or Backspace to revise the alignment."))
+                  (setq done T))))
+             ((= key 27) (setq pending nil done T) (redraw))
+             ((and (= key 8) pending)
+              (setq pending (cdr pending) end (if pending (cadar pending) start)
+                    arc (and arc pending))
+              (if (and radius (not arc)) (progn (grtext) (setq radius nil)))
+              (redraw)
+              (if pending (sr:road-sketch-preview (reverse pending) profile scheme dimensions nil)))
+             ((member key '(65 97))
+              (if radius (grtext))
+              (setq radius nil)
+              (if pending
+                (progn (setq arc T) (princ "\nArc: pick an endpoint or press R for a fixed radius."))
+                (princ "\nDraw a line first to set the starting tangent.")))
+             ((member key '(82 114))
+              (if arc
+                (progn
+                  (redraw)
+                  (if (setq radius (sr:number "Arc radius" radius nil))
+                    (progn
+                      (grtext -1 (strcat "Radius " (sr:length-summary radius)))
+                      (princ (strcat "\nRadius " (sr:length-summary radius)
+                        ". Aim to choose the side and sweep. Click to place, A for endpoint mode."))))
+                  (sr:road-sketch-preview (reverse pending) profile scheme dimensions nil))
+                (princ "\nSwitch to Arc with A before entering a radius.")))
+             ((member key '(80 112))
+              (redraw)
+              (if (setq updated (sr:configure-profile profile))
+                (progn
+                  (setq profile updated)
+                  (princ "\nCross section updated for this road.")))
+              (if radius (grtext -1 (strcat "Radius " (sr:length-summary radius))))
+              (if (and pending (setq problem (sr:road-sketch-preview (reverse pending) profile scheme dimensions T)))
+                (princ (strcat "\n" (car problem) " Press P to revise the cross section or Backspace to revise the alignment."))))
+             ((member key '(76 108))
+              (if radius (grtext))
+              (setq arc nil radius nil)
+              (princ "\nLine: pick the next point."))))))
+      (if radius (grtext))
+      (if pending (list (reverse pending) profile))))
+)
+
+(defun sr:create-road-profile (mode / active keyword default choice)
+  (if (equal mode "Draw")
+    (sr:configure-current-profile)
+    (progn
+      (if (setq active (sr:quick-profile))
         (progn
-          (princ "\nActive cross section:")
-          (sr:profile-summary active)))
-      (initget (strcat "Configure " keyword))
-      (setq choice (getkword (strcat "\nCross section [Configure/" keyword "] <" default ">: ")))
-      (if (null choice) (setq choice default))))
-  (if (and active (equal choice keyword))
-    active
-    (sr:configure-profile (sr:preset "Road")))
+          (setq keyword (if mode "Active" "Last")
+                default (if mode keyword "Configure"))
+          (if mode
+            (progn
+              (princ "\nActive cross section:")
+              (sr:profile-summary active)))
+          (initget (strcat "Configure " keyword))
+          (setq choice (getkword (strcat "\nCross section [Configure/" keyword "] <" default ">: ")))
+          (if (null choice) (setq choice default))))
+      (if (and active (equal choice keyword))
+        active
+        (sr:configure-profile (sr:preset "Road")))))
 )
 
 (defun sr:road-appearance-mode (/ mode)
@@ -4492,12 +5623,11 @@ Could not save the corridor data on alignment "
   (if (not (equal mode "Edges")) mode)
 )
 
-(defun sr:create-road (mode / *error* profile filter selection axes skipped points scheme dimensions total
-                             axis new-axis doc undo built sr:new sr:owner sr:previewing)
+(defun sr:create-road (mode / *error* profile filter selection axes skipped sketch draft scheme dimensions total
+                             axis sr:previewing)
   (defun *error* (msg)
+    (if (equal mode "Draw") (grtext))
     (redraw)
-    (if (and new-axis (not built) (entget new-axis)) (entdel new-axis))
-    (if undo (vla-EndUndoMark doc))
     (if (and msg (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*BREAK*")))
       (princ (strcat "\nCreate Road: " msg)))
     (princ))
@@ -4519,22 +5649,21 @@ Could not save the corridor data on alignment "
             (princ (strcat "\nSkipped " (itoa skipped) " managed, locked or unsuitable alignments.")))
           (if (or (equal mode "Draw") axes)
             (progn
-              (setq scheme (sr:road-appearance-mode) dimensions (sr:style-dimensions nil)
-                    total (apply '+ (append (mapcar 'cadr (car profile)) (mapcar 'cadr (cadr profile)))))
+              (setq scheme (sr:road-appearance-mode) dimensions (sr:style-dimensions nil))
               (if scheme
                 (progn
                   (initget "Default Set")
                   (if (equal "Set" (getkword "\nMarking dimensions [Default/Set] <Default>: "))
                     (setq dimensions
                       (sr:prompt-marking-dimensions dimensions)))))
-              (if (equal mode "Draw") (setq points (sr:road-sketch profile scheme dimensions)))
-              (if (or points axes)
+              (if (and (equal mode "Draw") (setq sketch (sr:road-sketch profile scheme dimensions)))
+                (setq draft (car sketch) profile (cadr sketch)))
+              (if (or draft axes)
                 (progn
-                  (princ (strcat "\n" (itoa (if points 1 (length axes)))
+                  (setq total (+ (sr:side-width profile 0) (sr:side-width profile 1)))
+                  (princ (strcat "\n" (itoa (if draft 1 (length axes)))
                     " road(s), total width per road " (sr:length-summary total) "."))
-                  (if points
-                    (if (not (sr:road-sketch-preview points profile scheme dimensions))
-                      (progn (princ "\nThe alignment has a sharp bend that cannot retain the section width.") (exit)))
+                  (if (null draft)
                     (progn
                       (setq sr:previewing T)
                       (foreach axis axes
@@ -4546,19 +5675,10 @@ Could not save the corridor data on alignment "
                   (if (equal "Build" (getkword "\n[Build/Cancel] <Cancel>: "))
                     (progn
                       (redraw)
-                      (if points
-                        (progn
-                          (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
-                          (setq undo (sr:begin-undo doc))
-                          (setq new-axis (sr:poly points nil (getvar "CLAYER"))
-                                axes (list new-axis))))
-                      (setq built (sr:quick-build axes profile scheme dimensions))
-                      (if (and new-axis (not built) (entget new-axis)) (entdel new-axis))
-                      (if undo (progn (vla-EndUndoMark doc) (setq undo nil)))
-                      (if built
+                      (if (sr:build-roads axes draft profile scheme dimensions)
                         (progn
                           (sr:remember-quick-profile profile)
-                          (princ (strcat "\nCreated " (itoa (length axes)) " road corridor(s)."))))))
+                          (princ (strcat "\nCreated " (itoa (if draft 1 (length axes))) " road corridor(s)."))))))
                   (redraw)))))))))
   (princ)
 )
