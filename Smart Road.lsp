@@ -1209,20 +1209,29 @@
   entity
 )
 
-(defun sr:poly (pts closed layer / data point vertices)
+(defun sr:make-poly (vertices closed layer / data vertex point)
+  (foreach vertex vertices
+    (setq point (car vertex)
+          data (cons (cons 10 (list (car point) (cadr point))) data))
+    (if (/= 0.0 (cdr vertex))
+      (setq data (cons (cons 42 (cdr vertex)) data))))
+  (if (entmake (append
+                 (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 layer)
+                       '(100 . "AcDbPolyline") (cons 90 (length vertices))
+                       (cons 70 (if closed 1 0)) (cons 38 (caddr (caar vertices))))
+                 (reverse data)))
+    (sr:own (entlast))
+    (exit))
+)
+
+(defun sr:poly (pts closed layer)
   (cond
     ((< (length pts) 2) nil)
     (sr:previewing
      (while (cdr pts)
        (grdraw (trans (car pts) 0 1) (trans (cadr pts) 0 1) 3)
        (setq pts (cdr pts))))
-    (T
-     (foreach point pts
-       (setq vertices (cons (cons 10 (list (car point) (cadr point))) vertices)))
-     (setq data (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 layer)
-                      '(100 . "AcDbPolyline") (cons 90 (length pts))
-                      (cons 70 (if closed 1 0)) (cons 38 (caddr (car pts)))))
-     (if (entmake (append data (reverse vertices))) (sr:own (entlast)) (exit))))
+    (T (sr:make-poly (mapcar '(lambda (point) (cons point 0.0)) pts) closed layer)))
 )
 
 (defun sr:circle (pt radius layer / data)
@@ -1320,7 +1329,9 @@
 )
 
 (defun sr:units-for-drawing ()
-  (or (sr:read-drawing-units) (sr:user-units))
+  (cond
+    ((sr:read-drawing-units))
+    (T (sr:user-units)))
 )
 
 (defun sr:unit-scale ()
@@ -1343,7 +1354,7 @@
 (defun sr:unit-keyword (label default / entry keyword keywords choices codes)
   (setq keywords "" choices "")
   (foreach entry sr:units
-    (setq keyword (or (cadddr entry) (cadr entry))
+    (setq keyword (if (cadddr entry) (cadddr entry) (cadr entry))
           keywords (strcat keywords (if codes " " "") keyword)
           choices (strcat choices (if codes "/" "") keyword)
           codes (cons (cons keyword (car entry)) codes)))
@@ -2917,9 +2928,14 @@
       (entmod (append (entget axis) '((-3 ("SR-CORRIDOR"))))))
 )
 
-(defun sr:quick-build (axes profile scheme dimensions
+(defun sr:quick-build (axes profile scheme dimensions)
+  (sr:build-roads axes nil profile scheme dimensions)
+)
+
+;; Create a sketched source inside the same undo group as its corridor.
+(defun sr:build-roads (axes draft profile scheme dimensions
                        / *error* sr:new sr:owner sr:previewing
-                         doc undo-open writing axis writes item result undo-failed rollback-failed locked paintable)
+                         doc undo-open writing axis writes item result undo-failed rollback-failed locked paintable draft-layer)
   (defun *error* (msg)
     (foreach item writes
       (setq result (vl-catch-all-apply 'sr:quick-clear-model (list item)))
@@ -2943,12 +2959,17 @@ Quick Build could not finish cleanup. Use U to undo the batch."
 Quick Build stopped. No corridors from this batch were kept.")))
     (princ)
   )
+  (setq draft-layer (if draft (getvar "CLAYER")))
   (cond
-    ((null axes) nil)
+    ((not (or axes draft)) nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL")))
      (princ "\nSet UNDO Control to All to undo Quick Build as one operation.")
      nil)
-    ((setq locked (sr:quick-locked-layer profile))
+    ((setq locked (cond
+                    ((sr:quick-locked-layer profile))
+                    ((and draft-layer
+                          (/= 0 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" draft-layer))))))
+                     draft-layer)))
      (princ (strcat "
 Unlock layer " locked " before using Quick Build."))
      nil)
@@ -2956,6 +2977,7 @@ Unlock layer " locked " before using Quick Build."))
      (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
      (setq undo-open (sr:begin-undo doc))
      (setq writing T)
+     (if draft (setq axes (list (sr:make-poly (sr:draft-vertices draft) nil draft-layer))))
      (regapp "SR-CORRIDOR")
      (regapp "SR-CORRIDOR-EDGE")
      (foreach axis axes
@@ -3016,17 +3038,20 @@ Could not save the corridor data on alignment "
   (if (eq result 'unavailable) (sr:configure profile) result)
 )
 
+(defun sr:configure-current-profile ()
+  (sr:configure-profile
+    (cond
+      ((sr:quick-profile))
+      (T (sr:default-profile))))
+)
+
 (defun c:SRPROFILE (/ profile saved)
-  (if (sr:ensure-units)
+  (if (and (sr:ensure-units) (setq profile (sr:configure-current-profile)))
     (progn
-      (setq profile (or (sr:quick-profile) (sr:default-profile))
-            profile (sr:configure-profile profile))
-      (if profile
-        (progn
-          (setq saved (sr:remember-quick-profile profile))
-          (princ (if (and saved (not (vl-catch-all-error-p saved)))
-                    "\nQuick Build profile saved."
-                    "\nCould not save the Quick Build profile."))))))
+      (setq saved (sr:remember-quick-profile profile))
+      (princ (if (and saved (not (vl-catch-all-error-p saved)))
+                "\nQuick Build profile saved."
+                "\nCould not save the Quick Build profile."))))
   (princ)
 )
 
@@ -4413,26 +4438,134 @@ Could not save the corridor data on alignment "
   (princ)
 )
 
-;; Keep the same corner offsets in the sketch and on the resulting polyline.
-(defun sr:draft-frames (points / a b frames direction)
-  (while (and (cdr points)
-              (setq b (droad:unit-vec (mapcar '- (cadr points) (car points))))
-              (setq direction (sr:offset-direction a b)))
-    (setq frames (cons (list (car points) direction) frames)
-          a b points (cdr points)))
-  (if (not (cdr points))
-    (reverse (cons (list (car points) (sr:offset-direction a nil)) frames)))
+;; A draft segment holds its WCS endpoints, endpoint tangents and signed bulge.
+(defun sr:draft-segment (start finish tangent / chord along turn end-tangent bulge)
+  (setq chord (droad:unit-vec (mapcar '- finish start)))
+  (if tangent
+    (progn
+      (setq along (srj:dot tangent chord) turn (srj:cross tangent chord))
+      ;; The endpoint must be within the forward half-plane (up to a semicircle).
+      (if (>= along -1e-10)
+        (progn
+          (setq bulge (/ turn (+ 1.0 (max 0.0 along)))
+                end-tangent (droad:unit-vec (mapcar '- (srj:scaled chord (* 2.0 along)) tangent)))
+          (if (< (abs bulge) 1e-8)
+            (list start finish chord chord 0.0)
+            (list start finish tangent end-tangent bulge)))))
+    (list start finish chord chord 0.0))
 )
 
-(defun sr:road-sketch-preview (points profile scheme dimensions / sr:preview-frames edge)
-  (sr:preview-path points 3)
-  (if (and (cdr points) (setq sr:preview-frames (sr:draft-frames points)))
+(defun sr:draft-radius (segment / bulge)
+  (setq bulge (abs (nth 4 segment)))
+  (if (> bulge 0.0)
+    (/ (* (distance (car segment) (cadr segment)) (+ 1.0 (* bulge bulge)))
+       (* 4.0 bulge)))
+)
+
+(defun sr:draft-vertices (segments)
+  (append
+    (mapcar '(lambda (segment) (cons (car segment) (nth 4 segment))) segments)
+    (list (cons (cadr (last segments)) 0.0)))
+)
+
+(defun sr:draft-arc-frame (start tangent normal signed-radius angle / along across)
+  (setq along (sin angle) across (sin (* 0.5 angle)))
+  (list (mapcar '+ start (srj:scaled tangent (* signed-radius along))
+                        (srj:scaled normal (* 2.0 signed-radius across across)))
+        (mapcar '+ (srj:scaled normal (cos angle)) (srj:scaled tangent (- along))))
+)
+
+;; Aim along the chord from START. Its angle is half the signed arc sweep.
+;; Pointing past the normal on either side stops at a semicircle.
+(defun sr:draft-radius-segment (start aim tangent radius / chord across sweep frame normal quarter)
+  (setq chord (mapcar '- aim start) across (srj:cross tangent chord))
+  (if (/= across 0.0)
+    (setq sweep (* 2.0 (atan across (max 0.0 (srj:dot tangent chord))))))
+  (if (and sweep (> (abs sweep) 4e-8))
+    (progn
+      (setq frame (sr:draft-arc-frame start tangent (sr:offset-direction nil tangent)
+                    (if (< sweep 0.0) (- radius) radius) sweep)
+            normal (cadr frame) quarter (* 0.25 sweep))
+      (list start (car frame) tangent (list (cadr normal) (- (car normal)) 0.0)
+            (/ (sin quarter) (cos quarter)))))
+)
+
+(defun sr:draft-arc-frames (segment radius envelope tolerance limit
+                            / start tangent normal sweep signed-radius count slice index angle frames)
+  (setq start (car segment) tangent (caddr segment)
+        normal (sr:offset-direction nil tangent)
+        sweep (* 4.0 (atan (nth 4 segment)))
+        signed-radius (if (< sweep 0.0) (- radius) radius)
+        count 1
+        slice (sin (* 0.25 sweep)))
+  ;; Subdivide by the sagitta of the outermost offset. Cap cursor preview work.
+  (while (and (< count limit) (> (* 2.0 (+ radius envelope) slice slice) tolerance))
+    (setq count (* 2 count) slice (sin (/ sweep (* 4.0 count)))))
+  (setq index 1)
+  (while (< index count)
+    (setq angle (* sweep (/ (float index) count))
+          frames (cons (sr:draft-arc-frame start tangent normal signed-radius angle) frames)
+          index (1+ index)))
+  frames
+)
+
+(defun sr:draft-geometry (segments profile limit / envelope tolerance left right incoming frames problem segment
+                                                  start finish direction radius bulge arc-frames)
+  (setq envelope (sr:profile-envelope profile) tolerance (sr:default 'chord-tolerance)
+        left (sr:side-width profile 0) right (sr:side-width profile 1))
+  (foreach segment segments
+    (setq start (car segment) finish (cadr segment)
+          direction (sr:offset-direction incoming (caddr segment))
+          incoming (cadddr segment)
+          radius (sr:draft-radius segment) bulge (nth 4 segment)
+          arc-frames (if radius (sr:draft-arc-frames segment radius envelope tolerance limit))
+          frames (append arc-frames (cons (list start direction) frames)))
+    (if (null problem)
+      (cond
+        ((null direction)
+         (setq problem (list "The highlighted bend is too sharp for the cross section." (list start finish))))
+        ((and radius (<= radius (+ (if (> bulge 0.0) left right) (sr:tol 1e-8))))
+         (setq problem (list "The highlighted arc is too tight for the inside road width."
+                             (cons start (append (mapcar 'car (reverse arc-frames)) (list finish)))))))))
+  (list (reverse (cons (list finish (sr:offset-direction incoming nil)) frames)) problem)
+)
+
+(defun sr:draft-strip-problem (frames profile / spine previous inner outer edge offset problem left right outline)
+  (setq spine (mapcar 'car frames) previous 0.0 inner spine)
+  (foreach edge (sr:profile-offsets profile)
+    (if (null problem)
+      (progn
+        (setq offset (car edge)
+              inner (if (< (* previous offset) 0.0) spine inner)
+              outer (sr:draft-offset-path frames offset))
+        (if (not (sr:strip-area inner outer (if (> offset 0.0) 1.0 -1.0)))
+          (setq problem (list "The highlighted road boundaries overlap or fold."
+                              (append inner (reverse outer) (list (car inner))))))
+        (if (> offset 0.0) (setq left outer) (setq right outer))
+        (setq previous offset inner outer))))
+  (cond
+    (problem)
+    ((and left right
+          (not (sr:outline-simple-p (setq outline (append left (reverse right))))))
+     (list "The highlighted road outline crosses itself." (append outline (list (car outline))))))
+)
+
+(defun sr:road-sketch-preview (segments profile scheme dimensions verify
+                              / geometry problem sr:preview-frames edge)
+  (setq geometry (sr:draft-geometry segments profile (if verify 4096 128))
+        sr:preview-frames (car geometry)
+        problem (cond
+                  ((cadr geometry))
+                  (verify (sr:draft-strip-problem sr:preview-frames profile))))
+  (sr:preview-path (mapcar 'car sr:preview-frames) (if problem 8 3))
+  (if problem
+    (sr:preview-path (cadr problem) 1)
     (progn
       (foreach edge (sr:profile-offsets profile)
         (sr:preview-path (sr:draft-offset-path sr:preview-frames (car edge)) 3))
       (if scheme
-        (sr:road-style-preview nil (list (list 0.0 0.0 profile nil)) scheme dimensions))
-      T))
+        (sr:road-style-preview nil (list (list 0.0 0.0 profile nil)) scheme dimensions))))
+  problem
 )
 
 (defun sr:road-style-preview (axis spans sr:appearance-scheme sr:appearance-dimensions
@@ -4441,49 +4574,126 @@ Could not save the corridor data on alignment "
   (sr:style-spans axis spans)
 )
 
-(defun sr:road-sketch (profile scheme dimensions / start current pending event done)
-  (if (setq start (getpoint "\nStart of alignment: "))
-    (progn
-      (setq start (trans start 1 0) pending (list start))
-      (princ "\nClick to add straight segments. Enter finishes, Backspace removes the last point.")
-      (while (not done)
-        (setq event (grread T 15 0))
-        (cond
-          ((member (car event) '(3 5))
-           (setq current (trans (cadr event) 1 0)
-                 current (list (car current) (cadr current) (caddr start)))
-           (redraw)
-           (if (> (distance current (car pending)) 1e-6)
-             (progn
-               (setq current (cons current pending))
-               (if (= 3 (car event)) (setq pending current)))
-             (setq current pending))
-           (sr:road-sketch-preview (reverse current) profile scheme dimensions))
-          ((and (= 2 (car event)) (member (cadr event) '(13 32))) (setq done T))
-          ((equal event '(2 27)) (setq pending nil done T))
-          ((and (equal event '(2 8)) (cdr pending))
-           (setq pending (cdr pending))
-           (redraw)
-           (sr:road-sketch-preview (reverse pending) profile scheme dimensions))))
-      (redraw)
-      (if (cdr pending) (reverse pending))))
+(defun sr:draft-snap-modes (mask / item modes)
+  (if (= 0 (logand mask 16384))
+    (foreach item '((1 . "_end") (2 . "_mid") (4 . "_cen") (8 . "_nod")
+                    (16 . "_qua") (32 . "_int") (64 . "_ins") (2048 . "_app"))
+      (if (/= 0 (logand mask (car item)))
+        (setq modes (if modes (strcat modes "," (cdr item)) (cdr item))))))
+  modes
 )
 
-(defun sr:create-road-profile (dedicated / active keyword default choice)
-  (if (setq active (sr:quick-profile))
+(defun sr:draft-point (point elevation / mask modes snapped)
+  (setq mask (getvar "OSMODE")
+        modes (sr:draft-snap-modes mask)
+        snapped (cond
+                  ((if modes (osnap point modes)))
+                  ((= 512 (logand mask (+ 16384 512))) (osnap point "_nea")))
+        point (trans (if snapped snapped point) 1 0))
+  (list (car point) (cadr point) elevation)
+)
+
+(defun sr:road-sketch (profile scheme dimensions
+                        / start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
+  (if (setq start (getpoint "\nStart of alignment: "))
     (progn
-      (setq keyword (if dedicated "Active" "Last")
-            default (if dedicated keyword "Configure"))
-      (if dedicated
+      (setq start (trans start 1 0) end start tolerance (max 1e-6 (sr:tol 1e-6)))
+      (princ "\nClick to add segments. [A]rc/[L]ine, [P]rofile, Backspace to remove, Enter to review, Esc to cancel.")
+      (while (not done)
+        (setq event (grread T 15 0) key (cadr event))
+        (cond
+          ((member (car event) '(3 5))
+           (setq current (sr:draft-point key (caddr start))
+                 moving (> (distance end current) tolerance)
+                 tangent (if arc (cadddr (car pending)))
+                 segment (if moving
+                           (if radius
+                             (sr:draft-radius-segment end current tangent radius)
+                             (sr:draft-segment end current tangent))))
+           (if (and segment radius (<= (distance end (cadr segment)) tolerance))
+             (setq segment nil))
+           (setq shown (if segment (cons segment pending) pending))
+           (redraw)
+           (setq problem (if shown (sr:road-sketch-preview (reverse shown) profile scheme dimensions nil)))
+           (cond
+             ((and arc moving (not segment))
+              (sr:preview-path (list end current) 1)
+              (if (= 3 (car event))
+                (princ (if radius
+                         "\nAim to either side of the starting tangent to set an arc sweep."
+                         "\nPick an arc endpoint ahead of the starting tangent (up to a semicircle)."))))
+             ((and segment (= 3 (car event)))
+              (if (and radius problem)
+                (princ (strcat "\n" (car problem) " Pick the other side or press R to change the radius."))
+                (setq pending shown end (cadr segment))))))
+          ((= 2 (car event))
+           (cond
+             ((member key '(13 32))
+              (redraw)
+              (if (null pending)
+                (princ "\nAdd at least one segment before reviewing the road.")
+                (if (setq problem (sr:road-sketch-preview (reverse pending) profile scheme dimensions T))
+                  (princ (strcat "\n" (car problem) " Press P to revise the cross section or Backspace to revise the alignment."))
+                  (setq done T))))
+             ((= key 27) (setq pending nil done T) (redraw))
+             ((and (= key 8) pending)
+              (setq pending (cdr pending) end (if pending (cadar pending) start)
+                    arc (and arc pending))
+              (if (and radius (not arc)) (progn (grtext) (setq radius nil)))
+              (redraw)
+              (if pending (sr:road-sketch-preview (reverse pending) profile scheme dimensions nil)))
+             ((member key '(65 97))
+              (if radius (grtext))
+              (setq radius nil)
+              (if pending
+                (progn (setq arc T) (princ "\nArc: pick an endpoint or press R for a fixed radius."))
+                (princ "\nDraw a line first to set the starting tangent.")))
+             ((member key '(82 114))
+              (if arc
+                (progn
+                  (redraw)
+                  (if (setq radius (sr:number "Arc radius" radius nil))
+                    (progn
+                      (grtext -1 (strcat "Radius " (sr:length-summary radius)))
+                      (princ (strcat "\nRadius " (sr:length-summary radius)
+                        ". Aim to choose the side and sweep. Click to place, A for endpoint mode."))))
+                  (sr:road-sketch-preview (reverse pending) profile scheme dimensions nil))
+                (princ "\nSwitch to Arc with A before entering a radius.")))
+             ((member key '(80 112))
+              (redraw)
+              (if (setq updated (sr:configure-profile profile))
+                (progn
+                  (setq profile updated)
+                  (princ "\nCross section updated for this road.")))
+              (if radius (grtext -1 (strcat "Radius " (sr:length-summary radius))))
+              (if (and pending (setq problem (sr:road-sketch-preview (reverse pending) profile scheme dimensions T)))
+                (princ (strcat "\n" (car problem) " Press P to revise the cross section or Backspace to revise the alignment."))))
+             ((member key '(76 108))
+              (if radius (grtext))
+              (setq arc nil radius nil)
+              (princ "\nLine: pick the next point."))))))
+      (if radius (grtext))
+      (if pending (list (reverse pending) profile))))
+)
+
+(defun sr:create-road-profile (mode / active keyword default choice)
+  (if (equal mode "Draw")
+    (sr:configure-current-profile)
+    (progn
+      (if (setq active (sr:quick-profile))
         (progn
-          (princ "\nActive cross section:")
-          (sr:profile-summary active)))
-      (initget (strcat "Configure " keyword))
-      (setq choice (getkword (strcat "\nCross section [Configure/" keyword "] <" default ">: ")))
-      (if (null choice) (setq choice default))))
-  (if (and active (equal choice keyword))
-    active
-    (sr:configure-profile (sr:preset "Road")))
+          (setq keyword (if mode "Active" "Last")
+                default (if mode keyword "Configure"))
+          (if mode
+            (progn
+              (princ "\nActive cross section:")
+              (sr:profile-summary active)))
+          (initget (strcat "Configure " keyword))
+          (setq choice (getkword (strcat "\nCross section [Configure/" keyword "] <" default ">: ")))
+          (if (null choice) (setq choice default))))
+      (if (and active (equal choice keyword))
+        active
+        (sr:configure-profile (sr:preset "Road")))))
 )
 
 (defun sr:road-appearance-mode (/ mode)
@@ -4492,12 +4702,11 @@ Could not save the corridor data on alignment "
   (if (not (equal mode "Edges")) mode)
 )
 
-(defun sr:create-road (mode / *error* profile filter selection axes skipped points scheme dimensions total
-                             axis new-axis doc undo built sr:new sr:owner sr:previewing)
+(defun sr:create-road (mode / *error* profile filter selection axes skipped sketch draft scheme dimensions total
+                             axis sr:previewing)
   (defun *error* (msg)
+    (if (equal mode "Draw") (grtext))
     (redraw)
-    (if (and new-axis (not built) (entget new-axis)) (entdel new-axis))
-    (if undo (vla-EndUndoMark doc))
     (if (and msg (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*BREAK*")))
       (princ (strcat "\nCreate Road: " msg)))
     (princ))
@@ -4519,22 +4728,21 @@ Could not save the corridor data on alignment "
             (princ (strcat "\nSkipped " (itoa skipped) " managed, locked or unsuitable alignments.")))
           (if (or (equal mode "Draw") axes)
             (progn
-              (setq scheme (sr:road-appearance-mode) dimensions (sr:style-dimensions nil)
-                    total (apply '+ (append (mapcar 'cadr (car profile)) (mapcar 'cadr (cadr profile)))))
+              (setq scheme (sr:road-appearance-mode) dimensions (sr:style-dimensions nil))
               (if scheme
                 (progn
                   (initget "Default Set")
                   (if (equal "Set" (getkword "\nMarking dimensions [Default/Set] <Default>: "))
                     (setq dimensions
                       (sr:prompt-marking-dimensions dimensions)))))
-              (if (equal mode "Draw") (setq points (sr:road-sketch profile scheme dimensions)))
-              (if (or points axes)
+              (if (and (equal mode "Draw") (setq sketch (sr:road-sketch profile scheme dimensions)))
+                (setq draft (car sketch) profile (cadr sketch)))
+              (if (or draft axes)
                 (progn
-                  (princ (strcat "\n" (itoa (if points 1 (length axes)))
+                  (setq total (+ (sr:side-width profile 0) (sr:side-width profile 1)))
+                  (princ (strcat "\n" (itoa (if draft 1 (length axes)))
                     " road(s), total width per road " (sr:length-summary total) "."))
-                  (if points
-                    (if (not (sr:road-sketch-preview points profile scheme dimensions))
-                      (progn (princ "\nThe alignment has a sharp bend that cannot retain the section width.") (exit)))
+                  (if (null draft)
                     (progn
                       (setq sr:previewing T)
                       (foreach axis axes
@@ -4546,19 +4754,10 @@ Could not save the corridor data on alignment "
                   (if (equal "Build" (getkword "\n[Build/Cancel] <Cancel>: "))
                     (progn
                       (redraw)
-                      (if points
-                        (progn
-                          (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
-                          (setq undo (sr:begin-undo doc))
-                          (setq new-axis (sr:poly points nil (getvar "CLAYER"))
-                                axes (list new-axis))))
-                      (setq built (sr:quick-build axes profile scheme dimensions))
-                      (if (and new-axis (not built) (entget new-axis)) (entdel new-axis))
-                      (if undo (progn (vla-EndUndoMark doc) (setq undo nil)))
-                      (if built
+                      (if (sr:build-roads axes draft profile scheme dimensions)
                         (progn
                           (sr:remember-quick-profile profile)
-                          (princ (strcat "\nCreated " (itoa (length axes)) " road corridor(s)."))))))
+                          (princ (strcat "\nCreated " (itoa (if draft 1 (length axes))) " road corridor(s)."))))))
                   (redraw)))))))))
   (princ)
 )
