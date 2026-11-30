@@ -854,6 +854,7 @@
     (island-length . 2.0) (island-width . 1.5)
     (stop-length . 12.0) (stop-width . 1.5)
     (platform-length . 30.0) (platform-width . 3.0)
+    (section-taper . 0.0) (transit-clearance . 0.0) (gore-spacing . 0.0)
     (marker-offset . 0.45) (marker-radius . 0.25)
     (turn-width . 3.25) (turn-length . 20.0) (turn-taper . 15.0)
     (approach-width . 7.0) (approach-length . 20.0)
@@ -910,6 +911,9 @@
     (stop-width "Bus stop width" nil)
     (platform-length "Platform length" nil)
     (platform-width "Platform width" nil)
+    (section-taper "Section transition length per end" T)
+    (transit-clearance "Linked transit clearance from corridor" T)
+    (gore-spacing "Ramp gore chevron spacing" T)
     (marking-width "Marking stripe width" nil)
     (marking-dash "Marking dash length" nil)
     (marking-gap "Marking gap between dashes" nil)
@@ -1061,20 +1065,16 @@
      (/ value (sr:drawing-to-display-factor (sr:units-for-drawing)))))
 )
 
+(setq sr:road-presets
+  '(("TwoWay" ((("Lane" 3.5)) (("Lane" 3.5))))
+    ("OneWay" (nil (("Lane" 3.5) ("Lane" 3.5))))
+    ("Divided" ((("Median" 1.0) ("Lane" 3.5) ("Lane" 3.5) ("Shoulder" 1.5))
+                (("Median" 1.0) ("Lane" 3.5) ("Lane" 3.5) ("Shoulder" 1.5))))
+    ("Complete" ((("Lane" 3.5) ("Parking" 2.5) ("Cycle" 1.75) ("Curb" 0.15) ("Walkway" 2.0))
+                 (("Lane" 3.5) ("Parking" 2.5) ("Cycle" 1.75) ("Curb" 0.15) ("Walkway" 2.0))))))
+
 (defun sr:preset-metres (group / option)
   (cond
-    ((equal group "Road")
-     (initget "TwoWay OneWay Divided Complete")
-     (setq option (getkword "\nRoad [TwoWay/OneWay/Divided/Complete] <TwoWay>: "))
-     (cond
-       ((equal option "OneWay") '(nil (("Lane" 3.5) ("Lane" 3.5))))
-       ((equal option "Divided")
-        '((("Median" 1.0) ("Lane" 3.5) ("Lane" 3.5) ("Shoulder" 1.5))
-          (("Median" 1.0) ("Lane" 3.5) ("Lane" 3.5) ("Shoulder" 1.5))))
-       ((equal option "Complete")
-        '((("Lane" 3.5) ("Parking" 2.5) ("Cycle" 1.75) ("Curb" 0.15) ("Walkway" 2.0))
-          (("Lane" 3.5) ("Parking" 2.5) ("Cycle" 1.75) ("Curb" 0.15) ("Walkway" 2.0))))
-       (T '((("Lane" 3.5)) (("Lane" 3.5))))))
     ((equal group "Walkway")
      (initget "OneSide BothSides Independent")
      (setq option (getkword "\nWalkway [OneSide/BothSides/Independent] <Independent>: "))
@@ -1186,36 +1186,47 @@
   (sr:profile-template-key (getstring "\nTemplate name (letters, digits, underscores): "))
 )
 
-(defun sr:configure (profile / action key value saved record source)
+(defun sr:configure (profile appearance / action key value saved record source choices preset)
   (sr:profile-summary profile)
+  (setq choices (if appearance "Left Right Preset Appearance Save Load Done Cancel" "Left Right Save Load Done Cancel"))
   (while (progn
-           (initget "Left Right Save Load Done Cancel")
-           (setq action (getkword "\nProfile [Left/Right/Save/Load/Done/Cancel] <Done>: "))
+           (initget choices)
+           (setq action (getkword (if appearance
+                                    "\nCross section [Left/Right/Preset/Appearance/Save/Load/Done/Cancel] <Done>: "
+                                    "\nCross section [Left/Right/Save/Load/Done/Cancel] <Done>: ")))
            (and action (not (member action '("Done" "Cancel")))))
     (cond
       ((equal action "Left") (setq profile (list (sr:edit-side (car profile) "Left") (cadr profile))))
       ((equal action "Right") (setq profile (list (car profile) (sr:edit-side (cadr profile) "Right"))))
+      ((equal action "Preset")
+       (initget "TwoWay OneWay Divided Complete")
+       (if (setq preset (getkword "\nRoad preset [TwoWay/OneWay/Divided/Complete]: "))
+         (setq profile (sr:scale-default-profile (cadr (assoc preset sr:road-presets))))))
+      ((equal action "Appearance") (setq appearance (sr:prompt-appearance appearance)))
       ((equal action "Save")
        (if (and (sr:profile-valid-p profile) (setq key (sr:template-key)))
          (progn
            (initget "Yes No")
            (if (or (not (getenv key))
                    (equal "Yes" (getkword "\nReplace saved template? [Yes/No] <No>: ")))
-             (setenv key (sr:pack-profile profile))))))
+             (sr:save-profile-template key profile appearance)))))
       ((equal action "Load")
        (if (and (setq key (sr:template-key)) (setq value (getenv key)))
          (progn
            (setq record (vl-catch-all-apply 'read (list value))
                  source (if (sr:profile-valid-p record)
                           (sr:unit-keyword "Legacy template: choose its original width unit" nil))
-                 saved (sr:unpack-profile value source))
+                 saved (sr:unpack-cross-section value source))
            (if saved
-             (setq profile saved)
+             (progn
+               (setq profile (car saved))
+               (if (and appearance (cadr saved)) (setq appearance (cadr saved))))
              (princ "\nThe template needs valid widths and an original unit.")))
          (princ "\nNo valid template with that name."))))
     (sr:profile-summary profile)
   )
-  (if (and (not (equal action "Cancel")) (sr:profile-valid-p profile)) profile)
+  (if (and (not (equal action "Cancel")) (sr:profile-valid-p profile))
+    (if appearance (list profile appearance) profile))
 )
 
 (defun sr:layer (name color / existing)
@@ -1912,13 +1923,21 @@
     (sr:pick-axis))
 )
 
-(defun sr:create (group / profile axis)
-  (if (and (setq profile (sr:configure-profile (sr:preset group))) (setq axis (sr:axis)))
-    (cond
-      ((sr:model axis) (princ "\nThis alignment already has a corridor. Use SREDIT."))
-      ((not (sr:quick-eligible-p axis)) (princ "\nChoose an editable source alignment."))
-      ((and (sr:preview axis (list profile nil)) (sr:build axis (list profile nil)))
-       (sr:remember-quick-profile profile))))
+(defun sr:create (group / section profile appearance axis)
+  (if (and (setq section (if (equal group "Road")
+                           (sr:configure-current-section)
+                           (sr:configure-section (sr:preset group) (cadr (sr:current-cross-section)))))
+           (setq axis (sr:axis)))
+    (progn
+      (setq profile (car section) appearance (cadr section))
+      (cond
+        ((sr:model axis) (princ "\nThis alignment already has a corridor. Use SREDIT."))
+        ((not (sr:quick-eligible-p axis)) (princ "\nChoose an editable source alignment."))
+        ((and (sr:preview axis (list profile nil) appearance)
+              (sr:build-roads (list axis) nil profile (sr:selected-style appearance)
+                              (sr:selected-marking-dimensions appearance)))
+         (sr:remember-cross-section section)
+         (princ "\nCorridor built. Select the original alignment with SREDIT to modify it.")))))
 )
 
 (defun sr:range (axis / first last length)
@@ -1933,7 +1952,7 @@
         (progn (princ "\nEnter an increasing range within the alignment.") nil))))
 )
 
-(defun sr:preview (axis model / *error* sr:previewing answer)
+(defun sr:preview (axis model appearance / *error* sr:previewing answer scheme)
   (defun *error* (msg) (redraw) (princ))
   (initget "Preview Build Cancel")
   (setq answer (getkword "\n[Preview/Build/Cancel] <Build>: "))
@@ -1941,6 +1960,8 @@
     (progn
       (setq sr:previewing T)
       (sr:render axis model)
+      (if (setq scheme (sr:selected-style appearance))
+        (sr:road-style-preview axis (sr:spans axis model) scheme (sr:selected-marking-dimensions appearance)))
       (initget "Build Cancel")
       (setq answer (getkword "\nPreview [Build/Cancel] <Cancel>: "))
       (redraw)
@@ -1973,7 +1994,7 @@
      (princ "\nThe range overlaps an existing section.")
      nil)
     ((setq profile (sr:configure-profile profile))
-     (setq taper (sr:number "Width transition length at each end" 0.0 T))
+     (setq taper (sr:number "Width transition length at each end" (sr:default 'section-taper) T))
      (vl-sort (cons (append range (list profile taper)) regions)
               '(lambda (a b) (< (car a) (car b)))))
   )
@@ -2023,7 +2044,7 @@
                      (setq regions (sr:set-region axis remaining (caddr selected))
                            model (if regions (list (car model) regions))))))
                (setq model nil))))
-          (if (and model (sr:confirm-station-limits axis model) (sr:preview axis model)) (sr:build axis model)))
+          (if (and model (sr:confirm-station-limits axis model) (sr:preview axis model nil)) (sr:build axis model)))
         (princ "\nThis alignment has no editable Smart Road corridor."))))
   (princ)
 )
@@ -2371,7 +2392,7 @@
         (initget "Left Right")
         (setq side (getkword "\nSide of alignment [Left/Right] <Right>: ")
               sign (if (equal side "Left") 1.0 -1.0)
-              gap (sr:number "Clearance from corridor edge" 0.0 T)
+              gap (sr:number "Clearance from corridor edge" (sr:default 'transit-clearance) T)
               length (sr:number "Feature length" (sr:default (if (equal kind "Stop") 'stop-length 'platform-length)) nil)
               width (sr:number "Feature width" (sr:default (if (equal kind "Stop") 'stop-width 'platform-width)) nil)
               values (list station sign gap length width)
@@ -2564,42 +2585,129 @@
     (strcat "SmartRoad_Profile_" name))
 )
 
-(defun sr:write-profile-dialog (file / line)
+;; Appearance is (scheme custom-dimensions-in-metres). Nil dimensions inherit SRSETTINGS.
+(setq sr:appearance-schemes '("Edges" "YellowDash" "DoubleYellow" "WhiteDash" "NoCenter")
+      sr:marking-keys '(marking-width marking-dash marking-gap marking-double-gap))
+
+(defun sr:marking-dimensions-valid-p (dimensions)
+  (and (listp dimensions) (equal 4 (vl-list-length dimensions))
+       (vl-every '(lambda (value) (and (numberp value) (> value 0.0))) dimensions))
+)
+
+(defun sr:appearance-valid-p (appearance)
+  (and (listp appearance) (equal 2 (vl-list-length appearance))
+       (member (car appearance) sr:appearance-schemes)
+       (or (null (cadr appearance)) (sr:marking-dimensions-valid-p (cadr appearance))))
+)
+
+(defun sr:selected-style (appearance)
+  (if (not (equal (car appearance) "Edges")) (car appearance))
+)
+
+(defun sr:selected-marking-dimensions (appearance)
+  (or (cadr appearance) (sr:style-dimensions nil))
+)
+
+(defun sr:write-appearance-tiles (file / line)
   (foreach line
-    '("sr_profile : dialog {"
-      "  label = \"Smart Road - Cross Section\";"
-      "  : text { key = \"units\"; width = 68; }"
-      "  : row {"
-      "    : boxed_column { label = \"Left of alignment\";"
-      "      : list_box { key = \"left\"; width = 35; height = 10; tabs = \"16\"; }"
+    '("  : boxed_column { label = \"Appearance\";"
+      "    : popup_list { key = \"appearance\"; label = \"Surface and centerline\"; width = 46; }"
+      "    : toggle { key = \"custom_dimensions\"; label = \"Use custom marking dimensions\"; }"
+      "    : text { key = \"marking_units\"; width = 68; }"
+      "    : row {"
+      "      : edit_box { key = \"marking-width\"; label = \"Stripe width\"; edit_width = 12; edit_limit = 24; }"
+      "      : edit_box { key = \"marking-dash\"; label = \"Dash length\"; edit_width = 12; edit_limit = 24; }"
       "    }"
-      "    : boxed_column { label = \"Right of alignment\";"
-      "      : list_box { key = \"right\"; width = 35; height = 10; tabs = \"16\"; }"
+      "    : row {"
+      "      : edit_box { key = \"marking-gap\"; label = \"Gap between dashes\"; edit_width = 12; edit_limit = 24; }"
+      "      : edit_box { key = \"marking-double-gap\"; label = \"Gap between double stripes\"; edit_width = 12; edit_limit = 24; }"
       "    }"
-      "  }"
-      "  : row {"
-      "    : popup_list { key = \"kind\"; label = \"Band type\"; width = 28; }"
-      "    : edit_box { key = \"width\"; label = \"Width\"; edit_width = 16; edit_limit = 24; }"
-      "  }"
-      "  : row {"
-      "    : button { key = \"add_left\"; label = \"Add Left\"; }"
-      "    : button { key = \"add_right\"; label = \"Add Right\"; }"
-      "    : button { key = \"insert\"; label = \"Insert Before\"; }"
-      "    : button { key = \"update\"; label = \"Update Selected\"; }"
-      "    : button { key = \"remove\"; label = \"Remove\"; }"
-      "  }"
-      "  : boxed_row { label = \"Template\";"
-      "    : edit_box { key = \"template\"; label = \"Name\"; edit_width = 19; edit_limit = 40; }"
-      "    : button { key = \"load\"; label = \"Load\"; }"
-      "    : button { key = \"save\"; label = \"Save\"; }"
-      "    : toggle { key = \"replace\"; label = \"Replace existing\"; }"
-      "  }"
-      "  : popup_list { key = \"legacy_units\"; label = \"Original unit of an unlabeled template\"; width = 36; }"
-      "  : text { key = \"status\"; width = 68; }"
-      "  ok_cancel;"
-      "}")
+      "  }")
     (write-line line file))
 )
+
+(defun sr:appearance-ui-enable (/ key mode)
+  (setq mode (if (equal (get_tile "custom_dimensions") "1") 0 1))
+  (foreach key sr:marking-keys (mode_tile (strcase (vl-symbol-name key) T) mode))
+)
+
+(defun sr:appearance-ui-refresh ()
+  (set_tile "appearance"
+    (itoa (- (length sr:appearance-schemes) (length (member (car sr:ui-appearance) sr:appearance-schemes)))))
+  (set_tile "custom_dimensions" (if (cadr sr:ui-appearance) "1" "0"))
+  (set_tile "marking_units" (strcat "Marking dimensions in " (sr:display-unit) ". Defaults come from Smart Road Settings."))
+  (mapcar
+    '(lambda (key value)
+       (set_tile (strcase (vl-symbol-name key) T) (sr:setting-text key value (sr:display-unit))))
+    sr:marking-keys (sr:selected-marking-dimensions sr:ui-appearance))
+  (sr:appearance-ui-enable)
+)
+
+(defun sr:appearance-ui-read (/ scheme current dimensions key value tile invalid)
+  (setq scheme (nth (atoi (get_tile "appearance")) sr:appearance-schemes))
+  (if (equal (get_tile "custom_dimensions") "1")
+    (progn
+      (setq current (sr:selected-marking-dimensions sr:ui-appearance))
+      (foreach key sr:marking-keys
+        (setq tile (strcase (vl-symbol-name key) T)
+              value (sr:setting-input key (vl-string-trim " " (get_tile tile)) (sr:display-unit) (car current))
+              current (cdr current))
+        (if (sr:setting-valid-p key value)
+          (setq dimensions (cons value dimensions))
+          (if (null invalid) (setq invalid tile))))))
+  (if invalid
+    (progn
+      (set_tile "status" (strcat "Enter a positive marking dimension in " (sr:display-unit) "."))
+      (mode_tile invalid 2)
+      (mode_tile invalid 3)
+      nil)
+    (list scheme (reverse dimensions)))
+)
+
+(defun sr:write-profile-dialog (file profile appearance / line)
+  (write-line "sr_profile : dialog {" file)
+  (write-line (if profile
+                "  label = \"Smart Road - Cross Section\";"
+                "  label = \"Smart Road - Surface and Markings\";") file)
+  (if profile
+    (foreach line
+      '("  : text { key = \"units\"; width = 68; }"
+        "  : row {"
+        "    : boxed_column { label = \"Left of alignment\";"
+        "      : list_box { key = \"left\"; width = 35; height = 10; tabs = \"16\"; }"
+        "    }"
+        "    : boxed_column { label = \"Right of alignment\";"
+        "      : list_box { key = \"right\"; width = 35; height = 10; tabs = \"16\"; }"
+        "    }"
+        "  }"
+        "  : row {"
+        "    : popup_list { key = \"kind\"; label = \"Band type\"; width = 28; }"
+        "    : edit_box { key = \"width\"; label = \"Width\"; edit_width = 16; edit_limit = 24; }"
+        "  }"
+        "  : row {"
+        "    : button { key = \"add_left\"; label = \"Add Left\"; }"
+        "    : button { key = \"add_right\"; label = \"Add Right\"; }"
+        "    : button { key = \"insert\"; label = \"Insert Before\"; }"
+        "    : button { key = \"update\"; label = \"Update Selected\"; }"
+        "    : button { key = \"remove\"; label = \"Remove\"; }"
+        "  }"
+        "  : row {"
+        "    : popup_list { key = \"road_preset\"; label = \"Road preset\"; width = 30; }"
+        "    : button { key = \"apply_preset\"; label = \"Apply preset\"; }"
+        "  }"
+        "  : boxed_row { label = \"Template\";"
+        "    : edit_box { key = \"template\"; label = \"Name\"; edit_width = 19; edit_limit = 40; }"
+        "    : button { key = \"load\"; label = \"Load\"; }"
+        "    : button { key = \"save\"; label = \"Save\"; }"
+        "    : toggle { key = \"replace\"; label = \"Replace existing\"; }"
+        "  }"
+        "  : popup_list { key = \"legacy_units\"; label = \"Original unit of an unlabeled template\"; width = 36; }")
+      (write-line line file)))
+  (if appearance (sr:write-appearance-tiles file))
+  (write-line "  : text { key = \"status\"; width = 68; }" file)
+  (write-line "  ok_cancel; }" file)
+)
+
 
 (defun sr:profile-ui-list (key bands / band)
   (start_list key)
@@ -2629,6 +2737,13 @@
   (sr:profile-ui-list "left" (car sr:ui-profile))
   (sr:profile-ui-list "right" (cadr sr:ui-profile))
   (sr:profile-ui-selection side index)
+)
+
+(defun sr:profile-ui-apply-preset (/ preset)
+  (setq preset (nth (atoi (get_tile "road_preset")) sr:road-presets)
+        sr:ui-profile (sr:scale-default-profile (cadr preset)))
+  (sr:profile-ui-refresh (if (car sr:ui-profile) 0 1) 0)
+  (set_tile "status" (strcat (car preset) " road preset applied."))
 )
 
 (defun sr:profile-ui-pick (side value)
@@ -2678,11 +2793,21 @@
   (vl-prin1-to-string (list "SR-PROFILE-2" (sr:scale-profile profile (/ 1.0 (sr:unit-scale)))))
 )
 
-(defun sr:unpack-profile (value legacy-unit / record profile source-scale)
+(defun sr:pack-cross-section (profile appearance)
+  (if appearance
+    (vl-prin1-to-string
+      (list "SR-PROFILE-3" (sr:scale-profile profile (/ 1.0 (sr:unit-scale))) appearance))
+    (sr:pack-profile profile))
+)
+
+(defun sr:unpack-cross-section (value legacy-unit / record profile source-scale appearance)
   (if value
     (progn
       (setq record (vl-catch-all-apply 'read (list value)))
       (cond
+        ((and (listp record) (equal (car record) "SR-PROFILE-3") (equal (vl-list-length record) 3))
+         (setq profile (cadr record) source-scale 1.0
+               appearance (if (sr:appearance-valid-p (caddr record)) (caddr record))))
         ((and (listp record) (equal (car record) "SR-PROFILE-2") (equal (vl-list-length record) 2))
          (setq profile (cadr record) source-scale 1.0))
         ((and (listp record) (equal (car record) "SR-PROFILE-1")
@@ -2691,7 +2816,17 @@
         ((setq source-scale (sr:unit-factor legacy-unit))
          (setq profile record)))
       (if (and source-scale (sr:profile-valid-p profile))
-        (sr:scale-profile profile (/ (sr:unit-scale) source-scale)))))
+        (list (sr:scale-profile profile (/ (sr:unit-scale) source-scale)) appearance))))
+)
+
+(defun sr:unpack-profile (value legacy-unit)
+  (car (sr:unpack-cross-section value legacy-unit))
+)
+
+(defun sr:save-profile-template (key profile appearance)
+  (setenv key
+    (sr:pack-cross-section profile
+      (or appearance (cadr (sr:unpack-cross-section (getenv key) nil)))))
 )
 
 (defun sr:unit-index (unit)
@@ -2706,7 +2841,7 @@
   (set_tile key (if allow-unspecified "0" (sr:unit-index unit)))
 )
 
-(defun sr:profile-ui-template (action / key value profile record source index)
+(defun sr:profile-ui-template (action / key value profile record source index section appearance)
   (setq key (sr:profile-template-key (vl-string-trim " " (get_tile "template"))))
   (cond
     ((null key)
@@ -2720,8 +2855,12 @@
      (cond
        ((and (sr:profile-valid-p record) (not source))
         (set_tile "status" "Choose the original width unit of this unlabeled template, then click Load."))
-       ((setq profile (sr:unpack-profile value source))
-        (setq sr:ui-profile profile)
+       ((setq section (sr:unpack-cross-section value source))
+        (setq profile (car section) sr:ui-profile profile)
+        (if (and sr:ui-appearance (cadr section))
+          (progn
+            (setq sr:ui-appearance (cadr section))
+            (sr:appearance-ui-refresh)))
         (sr:profile-ui-refresh (if (car profile) 0 1) 0)
         (set_tile "status" "Template loaded.")
         (set_tile "legacy_units" "0"))
@@ -2730,57 +2869,78 @@
      (set_tile "status" "Add at least one band before saving."))
     ((and (getenv key) (not (equal (get_tile "replace") "1")))
      (set_tile "status" "Enable Replace existing to overwrite this template."))
-    ((setenv key (sr:pack-profile sr:ui-profile))
+    ((and sr:ui-appearance (not (setq appearance (sr:appearance-ui-read)))) nil)
+    ((sr:save-profile-template key sr:ui-profile appearance)
      (set_tile "replace" "0")
      (set_tile "status" "Template saved."))
     (T (set_tile "status" "Could not save the template.")))
 )
 
-(defun sr:profile-ui-accept ()
-  (if (sr:profile-valid-p sr:ui-profile)
-    (done_dialog 1)
-    (set_tile "status" "Add at least one band to use this cross section."))
+(defun sr:profile-ui-accept (/ appearance)
+  (cond
+    ((and sr:ui-profile (not (sr:profile-valid-p sr:ui-profile)))
+     (set_tile "status" "Add at least one band to use this cross section."))
+    ((and sr:ui-appearance (not (setq appearance (sr:appearance-ui-read)))) nil)
+    (T
+     (setq sr:ui-appearance appearance)
+     (done_dialog 1)))
 )
 
-(defun sr:run-profile-dialog (path sr:ui-profile / sr:ui-side sr:ui-index band)
+(defun sr:run-profile-dialog (path sr:ui-profile sr:ui-appearance / sr:ui-side sr:ui-index band)
   (setq sr:ui-file (open path "w"))
   (if sr:ui-file
     (progn
-      (sr:write-profile-dialog sr:ui-file)
+      (sr:write-profile-dialog sr:ui-file sr:ui-profile sr:ui-appearance)
       (close sr:ui-file)
       (setq sr:ui-file nil sr:ui-dcl-id (load_dialog path))))
   (if (and sr:ui-dcl-id (> sr:ui-dcl-id 0) (new_dialog "sr_profile" sr:ui-dcl-id))
     (progn
-      (start_list "kind")
-      (foreach band sr:bands (add_list (car band)))
-      (end_list)
-      (set_tile "kind" "0")
-      (set_tile "units" (strcat "Bands are listed from the alignment outward. Widths are in " (sr:display-unit) "."))
-      (sr:unit-popup "legacy_units" nil T)
-      (set_tile "width" (sr:format-number (* (cadar sr:bands) (sr:unit-factor (sr:display-unit)))))
-      (sr:profile-ui-refresh (if (car sr:ui-profile) 0 1)
-                            (if (or (car sr:ui-profile) (cadr sr:ui-profile)) 0))
-      (action_tile "kind" "(set_tile \"width\" (sr:format-number (* (cadr (nth (atoi $value) sr:bands)) (sr:unit-factor (sr:display-unit)))))")
-      (action_tile "left" "(sr:profile-ui-pick 0 $value)")
-      (action_tile "right" "(sr:profile-ui-pick 1 $value)")
-      (action_tile "add_left" "(sr:profile-ui-edit \"add\" 0)")
-      (action_tile "add_right" "(sr:profile-ui-edit \"add\" 1)")
-      (action_tile "insert" "(sr:profile-ui-edit \"insert\" sr:ui-side)")
-      (action_tile "update" "(sr:profile-ui-edit \"update\" sr:ui-side)")
-      (action_tile "remove" "(sr:profile-ui-edit \"remove\" sr:ui-side)")
-      (action_tile "load" "(sr:profile-ui-template \"load\")")
-      (action_tile "save" "(sr:profile-ui-template \"save\")")
+      (if sr:ui-profile
+        (progn
+          (start_list "kind")
+          (foreach band sr:bands (add_list (car band)))
+          (end_list)
+          (set_tile "kind" "0")
+          (start_list "road_preset")
+          (foreach band sr:road-presets (add_list (car band)))
+          (end_list)
+          (set_tile "road_preset" "0")
+          (action_tile "apply_preset" "(sr:profile-ui-apply-preset)")
+          (set_tile "units" (strcat "Bands are listed from the alignment outward. Widths are in " (sr:display-unit) "."))
+          (sr:unit-popup "legacy_units" nil T)
+          (set_tile "width" (sr:format-number (* (cadar sr:bands) (sr:unit-factor (sr:display-unit)))))
+          (sr:profile-ui-refresh (if (car sr:ui-profile) 0 1)
+                                (if (or (car sr:ui-profile) (cadr sr:ui-profile)) 0))
+          (action_tile "kind" "(set_tile \"width\" (sr:format-number (* (cadr (nth (atoi $value) sr:bands)) (sr:unit-factor (sr:display-unit)))))")
+          (action_tile "left" "(sr:profile-ui-pick 0 $value)")
+          (action_tile "right" "(sr:profile-ui-pick 1 $value)")
+          (action_tile "add_left" "(sr:profile-ui-edit \"add\" 0)")
+          (action_tile "add_right" "(sr:profile-ui-edit \"add\" 1)")
+          (action_tile "insert" "(sr:profile-ui-edit \"insert\" sr:ui-side)")
+          (action_tile "update" "(sr:profile-ui-edit \"update\" sr:ui-side)")
+          (action_tile "remove" "(sr:profile-ui-edit \"remove\" sr:ui-side)")
+          (action_tile "load" "(sr:profile-ui-template \"load\")")
+          (action_tile "save" "(sr:profile-ui-template \"save\")")))
+      (if sr:ui-appearance
+        (progn
+          (start_list "appearance")
+          (add_list "Edges only (no surfaces or markings)")
+          (foreach band (cdr sr:appearance-schemes) (add_list band))
+          (end_list)
+          (sr:appearance-ui-refresh)
+          (action_tile "custom_dimensions" "(sr:appearance-ui-enable)")))
       (action_tile "accept" "(sr:profile-ui-accept)")
       (action_tile "cancel" "(done_dialog 0)")
-      (if (= (start_dialog) 1) sr:ui-profile))
+      (if (= (start_dialog) 1)
+        (if sr:ui-appearance (list sr:ui-profile sr:ui-appearance) sr:ui-profile)))
     'unavailable)
 )
 
-(defun sr:configure-dialog (profile / path sr:ui-file sr:ui-dcl-id result)
+(defun sr:configure-dialog (profile appearance / path sr:ui-file sr:ui-dcl-id result)
   (setq path (vl-filename-mktemp "smart-road-profile-" nil ".dcl"))
   (if path
     (progn
-      (setq result (vl-catch-all-apply 'sr:run-profile-dialog (list path profile)))
+      (setq result (vl-catch-all-apply 'sr:run-profile-dialog (list path profile appearance)))
       (if sr:ui-file (close sr:ui-file))
       (if (and sr:ui-dcl-id (> sr:ui-dcl-id 0)) (unload_dialog sr:ui-dcl-id))
       (if (findfile path) (vl-file-delete path))
@@ -2996,18 +3156,23 @@
   (princ)
 )
 
-;;; Reuse the most recently accepted corridor profile across selected alignments.
+;;; Reuse the most recently accepted cross section across selected alignments.
 
-(defun sr:remember-quick-profile (profile)
-  (if (sr:profile-valid-p profile)
+(defun sr:remember-cross-section (section)
+  (if (sr:profile-valid-p (car section))
     (vl-catch-all-apply 'setenv
-      (list "SmartRoad_QuickProfile" (sr:pack-profile profile))))
+      (list "SmartRoad_QuickProfile" (sr:pack-cross-section (car section) (cadr section)))))
 )
 
-(defun sr:quick-profile (/ profile)
-  (setq profile (vl-catch-all-apply 'sr:unpack-profile
+(defun sr:active-cross-section (/ section)
+  (setq section (vl-catch-all-apply 'sr:unpack-cross-section
                   (list (getenv "SmartRoad_QuickProfile") nil)))
-  (if (not (vl-catch-all-error-p profile)) profile)
+  (if (and section (not (vl-catch-all-error-p section)))
+    (list (car section) (or (cadr section) '("Edges" nil))))
+)
+
+(defun sr:current-cross-section ()
+  (or (sr:active-cross-section) (list (sr:default-profile) '("Edges" nil)))
 )
 
 (defun sr:quick-eligible-p (axis / data)
@@ -3117,7 +3282,7 @@ Could not save the corridor data on alignment "
      T))
 )
 
-(defun c:SRQUICK (/ filter selection axes profile default-profile skipped)
+(defun c:SRQUICK (/ filter selection axes section appearance default-section skipped)
   (if (sr:ready-p)
     (progn
       (setq filter '((0 . "LINE,ARC,LWPOLYLINE") (410 . "Model"))
@@ -3135,41 +3300,44 @@ Could not save the corridor data on alignment "
               " managed, generated, locked or unsuitable alignments.")))
           (if axes
             (progn
-              (setq profile (sr:quick-profile))
-              (if (not profile)
+              (setq section (sr:active-cross-section))
+              (if (not section)
                 (progn
-                  (setq profile (sr:default-profile)
-                        default-profile T)
+                  (setq section (sr:current-cross-section)
+                        default-section T)
                   (princ (strcat "\nUsing the default profile: one " (sr:length-summary (sr:default 'lane-width))
                                  " lane per side."))))
-              (if (sr:quick-build axes profile nil nil)
+              (setq appearance (cadr section))
+              (if (sr:quick-build axes (car section) (sr:selected-style appearance) (sr:selected-marking-dimensions appearance))
                 (progn
-                  (if default-profile (sr:remember-quick-profile profile))
+                  (if default-section (sr:remember-cross-section section))
                   (princ (strcat "\nQuick Build created "
                                  (itoa (length axes)) " corridors.")))))
             (princ "\nNo eligible alignment selected."))))))
   (princ)
 )
 
-(defun sr:configure-profile (profile / result)
-  (setq result (sr:configure-dialog profile))
-  (if (eq result 'unavailable) (sr:configure profile) result)
+(defun sr:configure-section (profile appearance / result)
+  (setq result (sr:configure-dialog profile appearance))
+  (if (eq result 'unavailable) (sr:configure profile appearance) result)
 )
 
-(defun sr:configure-current-profile ()
-  (sr:configure-profile
-    (cond
-      ((sr:quick-profile))
-      (T (sr:default-profile))))
+(defun sr:configure-profile (profile)
+  (sr:configure-section profile nil)
 )
 
-(defun c:SRPROFILE (/ profile saved)
-  (if (and (sr:ensure-units) (setq profile (sr:configure-current-profile)))
+(defun sr:configure-current-section (/ section)
+  (setq section (sr:current-cross-section))
+  (sr:configure-section (car section) (cadr section))
+)
+
+(defun c:SRPROFILE (/ section saved)
+  (if (and (sr:ensure-units) (setq section (sr:configure-current-section)))
     (progn
-      (setq saved (sr:remember-quick-profile profile))
+      (setq saved (sr:remember-cross-section section))
       (princ (if (and saved (not (vl-catch-all-error-p saved)))
-                "\nQuick Build profile saved."
-                "\nCould not save the Quick Build profile."))))
+                "\nActive cross section saved."
+                "\nCould not save the active cross section."))))
   (princ)
 )
 
@@ -3293,7 +3461,7 @@ Could not save the corridor data on alignment "
               (princ "\nOutside stations are kept; taper lengths are limited by each remaining section."))
             (if (setq profile (sr:section-profile (if prior (caddr prior) (car model))))
               (progn
-                (setq taper (sr:number "Transition length at each end" (if prior (cadddr prior) 0.0) T)
+                (setq taper (sr:number "Transition length at each end" (if prior (cadddr prior) (sr:default 'section-taper)) T)
                       updated (vl-sort
                                 (cons (append range (list profile taper))
                                       retained)
@@ -4713,9 +4881,9 @@ Could not save the corridor data on alignment "
 (defun sr:style-dimensions (entity / dimensions)
   (if entity
     (setq dimensions (cddr (sr:extent (cdadr (assoc -3 (entget entity '("SR-ROAD-STYLE"))))))))
-  (if (and (= 4 (length dimensions)) (vl-every '(lambda (value) (> value 0.0)) dimensions))
+  (if (sr:marking-dimensions-valid-p dimensions)
     dimensions
-    (mapcar 'sr:default-m '(marking-width marking-dash marking-gap marking-double-gap)))
+    (mapcar 'sr:default-m sr:marking-keys))
 )
 
 (defun sr:prompt-marking-dimensions (dimensions)
@@ -5229,7 +5397,7 @@ Could not save the corridor data on alignment "
                 (setq painted (car (sr:style-owned (car pair)))
                       width (* (car (sr:style-dimensions painted)) (sr:unit-scale))
                       ramp-width (* (car (sr:style-dimensions (car (sr:style-owned (cadr pair))))) (sr:unit-scale))
-                      spacing (sr:number "Gore chevron spacing (0 skips chevrons)" 0.0 T))
+                      spacing (sr:number "Gore chevron spacing (0 skips chevrons)" (sr:default 'gore-spacing) T))
                 (setq plan (srj:ramp-markings plan width ramp-width spacing)
                       tag (srj:ramp-tag mode ma ra side stations))
                 (srj:ramp-preview plan)
@@ -5245,28 +5413,44 @@ Could not save the corridor data on alignment "
   (princ)
 )
 
-(defun c:SRSTYLE (/ axis model mode current dimensions)
+(defun sr:prompt-appearance (appearance / scheme dimensions)
+  (initget "Edges YellowDash DoubleYellow WhiteDash NoCenter")
+  (setq scheme (or (getkword (strcat "\nAppearance [Edges/YellowDash/DoubleYellow/WhiteDash/NoCenter] <"
+                                    (car appearance) ">: "))
+                   (car appearance)))
+  (if (not (equal scheme "Edges"))
+    (progn
+      (initget "Keep Defaults Set")
+      (setq dimensions
+        (cond
+          ((equal "Set" (setq dimensions (getkword "\nMarking dimensions [Keep/Defaults/Set] <Keep>: ")))
+           (sr:prompt-marking-dimensions (sr:selected-marking-dimensions appearance)))
+          ((equal "Defaults" dimensions) nil)
+          (T (cadr appearance)))))
+    (setq dimensions (cadr appearance)))
+  (list scheme dimensions)
+)
+
+(defun c:SRSTYLE (/ axis model current appearance result scheme)
   (if (and (sr:ready-p)
            (or (= 0 (logand 2 (getvar "UNDOCTL")))
                (progn (princ "\nEnable UNDO (All) first.") nil))
            (setq axis (sr:pick-corridor)))
     (if (sr:model-valid-p (setq model (sr:model axis)))
       (progn
-        (setq current (car (sr:style-owned (cdr (assoc 5 (entget axis))))))
-        (initget "YellowDash DoubleYellow WhiteDash NoCenter Clear")
-        (setq mode (getkword
-          (strcat "\nAppearance [YellowDash/DoubleYellow/WhiteDash/NoCenter/Clear] <"
-                  (if current (sr:style-scheme current) "YellowDash") ">: ")))
-        (if (equal mode "Clear")
-          (sr:style-change axis model nil nil)
+        (setq current (car (sr:style-owned (cdr (assoc 5 (entget axis)))))
+              appearance (if current
+                           (list (sr:style-scheme current) (sr:style-dimensions current))
+                           (cadr (sr:active-cross-section))))
+        (if (not (sr:selected-style appearance))
+          (setq appearance (list "YellowDash" (cadr appearance))))
+        (setq result (sr:configure-dialog nil appearance))
+        (if (eq result 'unavailable)
+          (setq result (list nil (sr:prompt-appearance appearance))))
+        (if result
           (progn
-            (if (null mode) (setq mode (if current (sr:style-scheme current) "YellowDash")))
-            (setq dimensions (sr:style-dimensions current))
-            (initget "Keep Set")
-            (if (equal "Set" (getkword "\nMarking dimensions [Keep/Set] <Keep>: "))
-              (setq dimensions
-                (sr:prompt-marking-dimensions dimensions)))
-            (sr:style-change axis model mode dimensions))))
+            (setq appearance (cadr result) scheme (sr:selected-style appearance))
+            (sr:style-change axis model scheme (sr:selected-marking-dimensions appearance)))))
       (princ "\nSelect the source alignment of a Smart Road corridor.")))
   (princ)
 )
@@ -5592,8 +5776,12 @@ Could not save the corridor data on alignment "
   (list (car point) (cadr point) elevation)
 )
 
-(defun sr:road-sketch (profile scheme dimensions
-                        / start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
+(defun sr:road-sketch (section / profile appearance scheme dimensions
+                        start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
+  (setq profile (car section)
+        appearance (cadr section)
+        scheme (sr:selected-style appearance)
+        dimensions (sr:selected-marking-dimensions appearance))
   (if (setq start (getpoint "\nStart of alignment: "))
     (progn
       (setq start (trans start 1 0) end start tolerance (sr:tol 1e-6))
@@ -5660,9 +5848,11 @@ Could not save the corridor data on alignment "
                 (princ "\nSwitch to Arc with A before entering a radius.")))
              ((member key '(80 112))
               (redraw)
-              (if (setq updated (sr:configure-profile profile))
+              (if (setq updated (sr:configure-section profile appearance))
                 (progn
-                  (setq profile updated)
+                  (setq section updated profile (car section) appearance (cadr section)
+                        scheme (sr:selected-style appearance)
+                        dimensions (sr:selected-marking-dimensions appearance))
                   (princ "\nCross section updated for this road.")))
               (if radius (grtext -1 (strcat "Radius " (sr:length-summary radius))))
               (if (and pending (setq problem (sr:road-sketch-preview (reverse pending) profile scheme dimensions T)))
@@ -5672,37 +5862,25 @@ Could not save the corridor data on alignment "
               (setq arc nil radius nil)
               (princ "\nLine: pick the next point."))))))
       (if radius (grtext))
-      (if pending (list (reverse pending) profile))))
+      (if pending (list (reverse pending) section))))
 )
 
-(defun sr:create-road-profile (mode / active keyword default choice)
-  (if (equal mode "Draw")
-    (sr:configure-current-profile)
+(defun sr:create-road-section (mode / active choice)
+  (if (and (not (equal mode "Draw")) (setq active (sr:active-cross-section)))
     (progn
-      (if (setq active (sr:quick-profile))
-        (progn
-          (setq keyword (if mode "Active" "Last")
-                default (if mode keyword "Configure"))
-          (if mode
-            (progn
-              (princ "\nActive cross section:")
-              (sr:profile-summary active)))
-          (initget (strcat "Configure " keyword))
-          (setq choice (getkword (strcat "\nCross section [Configure/" keyword "] <" default ">: ")))
-          (if (null choice) (setq choice default))))
-      (if (and active (equal choice keyword))
-        active
-        (sr:configure-profile (sr:preset "Road")))))
+      (princ "\nActive cross section:")
+      (sr:profile-summary (car active))
+      (princ (strcat "\nAppearance: " (car (cadr active))))
+      (initget "Configure Active")
+      (setq choice (getkword "\nCross section [Configure/Active] <Active>: "))
+      (if (equal choice "Configure")
+        (sr:configure-section (car active) (cadr active))
+        active))
+    (sr:configure-current-section))
 )
 
-(defun sr:road-appearance-mode (/ mode)
-  (initget "Edges YellowDash DoubleYellow WhiteDash NoCenter")
-  (setq mode (getkword "\nAppearance [Edges/YellowDash/DoubleYellow/WhiteDash/NoCenter] <Edges>: "))
-  (if (not (equal mode "Edges")) mode)
-)
-
-(defun sr:create-road (mode / *error* profile filter selection axes skipped sketch draft scheme dimensions total
-                             axis sr:previewing)
+(defun sr:create-road (mode / *error* section profile appearance filter selection axes skipped sketch draft
+                             scheme dimensions total axis sr:previewing)
   (defun *error* (msg)
     (if (equal mode "Draw") (grtext))
     (redraw)
@@ -5713,7 +5891,7 @@ Could not save the corridor data on alignment "
     (progn
       (setq filter '((0 . "LINE,ARC,LWPOLYLINE") (410 . "Model")))
       (if (not (equal mode "Draw")) (setq selection (ssget "_I" filter)))
-      (if (setq profile (sr:create-road-profile mode))
+      (if (setq section (sr:create-road-section mode))
         (progn
           (if (null mode)
             (progn
@@ -5727,15 +5905,11 @@ Could not save the corridor data on alignment "
             (princ (strcat "\nSkipped " (itoa skipped) " managed, locked or unsuitable alignments.")))
           (if (or (equal mode "Draw") axes)
             (progn
-              (setq scheme (sr:road-appearance-mode) dimensions (sr:style-dimensions nil))
-              (if scheme
-                (progn
-                  (initget "Default Set")
-                  (if (equal "Set" (getkword "\nMarking dimensions [Default/Set] <Default>: "))
-                    (setq dimensions
-                      (sr:prompt-marking-dimensions dimensions)))))
-              (if (and (equal mode "Draw") (setq sketch (sr:road-sketch profile scheme dimensions)))
-                (setq draft (car sketch) profile (cadr sketch)))
+              (if (and (equal mode "Draw") (setq sketch (sr:road-sketch section)))
+                (setq draft (car sketch) section (cadr sketch)))
+              (setq profile (car section) appearance (cadr section)
+                    scheme (sr:selected-style appearance)
+                    dimensions (sr:selected-marking-dimensions appearance))
               (if (or draft axes)
                 (progn
                   (setq total (+ (sr:side-width profile 0) (sr:side-width profile 1)))
@@ -5755,7 +5929,7 @@ Could not save the corridor data on alignment "
                       (redraw)
                       (if (sr:build-roads axes draft profile scheme dimensions)
                         (progn
-                          (sr:remember-quick-profile profile)
+                          (sr:remember-cross-section section)
                           (princ (strcat "\nCreated " (itoa (if draft 1 (length axes))) " road corridor(s)."))))))
                   (redraw)))))))))
   (princ)

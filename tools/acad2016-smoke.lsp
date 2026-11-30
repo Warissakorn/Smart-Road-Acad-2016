@@ -70,7 +70,7 @@
             text (sr:setting-text key metres (car unit))
             actual (sr:read-number text))
       (srsmoke:check (strcat "display " (vl-symbol-name key) " in " (car unit))
-        (and actual (equal (/ actual expected) 1.0 1e-4)) T)
+        (and actual (if (= expected 0.0) (= actual 0.0) (equal (/ actual expected) 1.0 1e-4))) T)
       (srsmoke:check (strcat "unedited value " (vl-symbol-name key) " in " (car unit))
         (equal (sr:setting-input key text (car unit) metres) metres) T)))
   (foreach item '((marking-width "120") (marking-dash "3000") (marking-gap "6000")
@@ -130,7 +130,7 @@
   (srsmoke:check "switching back restores the original display" (sr:length-summary scale) "1 m")
 )
 
-(defun c:SRSMOKECHECK (/ *error* doc insunits ltscale saved user user-checked undo sr:settings-cache)
+(defun c:SRSMOKECHECK (/ *error* doc insunits ltscale saved section user user-checked undo sr:settings-cache)
   (defun *error* (message)
     (if undo (vla-EndUndoMark doc))
     (if user-checked (setenv "SmartRoad_Settings" (if user user "")))
@@ -158,11 +158,23 @@
      (srsmoke:units "mm" 1000.0)
      (srsmoke:units "ft" (/ 1.0 0.3048))
      (sr:write-drawing-units "m" "m")
-     (setq saved (sr:pack-profile (sr:default-profile)))
+     (setq saved (sr:pack-profile (sr:default-profile))
+           section (sr:pack-cross-section (sr:default-profile) '("WhiteDash" (0.175 4.0 7.0 0.23))))
      (sr:write-drawing-units "mm" "ft")
      (setvar "INSUNITS" 0)
      (srsmoke:check "portable template loads in different plugin units"
        (sr:unpack-profile saved nil) '((("Lane" 3500.0)) (("Lane" 3500.0))))
+     (srsmoke:check "appearance and marking dimensions survive a change of drawing/display units"
+       (sr:unpack-cross-section section nil)
+       '(((("Lane" 3500.0)) (("Lane" 3500.0))) ("WhiteDash" (0.175 4.0 7.0 0.23))))
+     (srsmoke:check "geometry-only templates have no appearance" (cadr (sr:unpack-cross-section saved nil)) nil)
+     (srsmoke:check "invalid marking dimensions do not invalidate template widths"
+       (sr:unpack-cross-section
+         "(\"SR-PROFILE-3\" (((\"Lane\" 3.5)) ((\"Lane\" 3.5))) (\"WhiteDash\" (0 3 6 0.12)))" nil)
+       '(((("Lane" 3500.0)) (("Lane" 3500.0))) nil))
+     (srsmoke:check "inherited marking dimensions resolve to drawing settings"
+       (sr:selected-marking-dimensions '("WhiteDash" nil)) (sr:style-dimensions nil))
+     (srsmoke:check "edges-only templates skip styling" (sr:selected-style '("Edges" nil)) nil)
      (srsmoke:check "legacy tagged template uses stored source scale"
        (sr:unpack-profile
          (vl-prin1-to-string '("SR-PROFILE-1" 2 3.280839895 ((("Lane" 11.4829396325)) (("Lane" 11.4829396325)))))
