@@ -16,7 +16,7 @@ XML_SCHEMA = {
     "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
 }
 PANELS = {
-    "ROADS": ("Roads", ("SRDRAWROAD", "SRBUILDROAD", "SRPROFILE")),
+    "ROADS": ("Roads", ("SRDRAWROAD", "SRDRAWLANE", "SRBUILDROAD", "SRPROFILE")),
     "CORRIDOR": ("Corridor", ("SREDIT", "SRSECTION")),
     "JUNCTIONS": ("Junctions", ("SRJUNCTION", "SRCONNECT")),
     "WALK_TRANSIT": ("Walk & Transit", ("SRWALK", "SRTRANSIT")),
