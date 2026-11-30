@@ -103,7 +103,7 @@
 (defun droad:wcs-angle (p1 p2 / dx dy)
   (setq dx (- (car p2) (car p1))
         dy (- (cadr p2) (cadr p1)))
-  (if (and (equal dx 0.0 1e-10) (equal dy 0.0 1e-10))
+  (if (and (= dx 0.0) (= dy 0.0))
     0.0
     (atan dy dx)
   )
@@ -116,7 +116,7 @@
 
 (defun droad:unit-vec (v / len)
   (setq len (distance '(0.0 0.0 0.0) v))
-  (if (> len 1e-8)
+  (if (> len 0.0)
     (mapcar '(lambda (x) (/ x len)) v)
     '(1.0 0.0 0.0)
   )
@@ -147,11 +147,11 @@
               ((<= (abs (- prm s-prm)) 1e-4)
                (setq deriv (vlax-curve-getFirstDeriv cl-en s-prm)
                      vec   (mapcar '- pt (vlax-curve-getStartPoint cl-en)))
-               (>= (apply '+ (mapcar '* vec deriv)) -1e-3))
+               (>= (apply '+ (mapcar '* vec deriv)) (- (sr:area-tol 1e-3))))
               ((<= (abs (- prm e-prm)) 1e-4)
                (setq deriv (vlax-curve-getFirstDeriv cl-en e-prm)
                      vec   (mapcar '- pt (vlax-curve-getEndPoint cl-en)))
-               (<= (apply '+ (mapcar '* vec deriv)) 1e-3))
+               (<= (apply '+ (mapcar '* vec deriv)) (sr:area-tol 1e-3)))
               (T T)
             )
           )
@@ -253,7 +253,7 @@
 ;; --------------------------------------------------------------------------
 ;; 4. Auto-Extend Centerline Ends When Snapped to Existing Road Edge
 ;; --------------------------------------------------------------------------
-(defun droad:extend-cl-to-junctions (cl-en def-w spc / ss-cl i ocl old-cls p-s p-e near-s near-e old-w d u-dir p-far tmp-ln raw-int hits p-hit ext-ln was-lw)
+(defun droad:extend-cl-to-junctions (cl-en def-w spc / ss-cl i ocl old-cls p-s p-e near-s near-e old-w d u-dir p-far tmp-ln raw-int hits p-hit ext-ln was-lw reach tolerance)
   (if (not (vlax-curve-isClosed cl-en))
     (progn
       (setq ss-cl (ssget "_X" (list '(0 . "LINE,ARC,LWPOLYLINE") '(8 . "ROAD-CENTER") (cons 410 "Model"))))
@@ -271,14 +271,15 @@
       )
       (if old-cls
         (progn
+          (setq reach (sr:tol 0.35) tolerance (sr:tol 1e-3))
           ;; Check Start Point
           (setq p-s (vlax-curve-getStartPoint cl-en))
-          (if (not (vl-some '(lambda (c) (<= (distance p-s (vlax-curve-getClosestPointTo c p-s)) (sr:tol 1e-3))) old-cls))
+          (if (not (vl-some '(lambda (c) (<= (distance p-s (vlax-curve-getClosestPointTo c p-s)) tolerance)) old-cls))
             (progn
               (foreach ocl old-cls
                 (setq old-w (droad:get-width-xdata ocl def-w)
                       d     (distance p-s (vlax-curve-getClosestPointTo ocl p-s)))
-                (if (and (null near-s) (<= d (+ (* 0.5 old-w) 0.35)))
+                (if (and (null near-s) (<= d (+ (* 0.5 old-w) reach)))
                   (setq near-s (cons ocl old-w))
                 )
               )
@@ -293,7 +294,7 @@
                     (progn
                       (setq hits  (vl-sort (droad:flat-to-pts raw-int) '(lambda (a b) (< (distance p-s a) (distance p-s b))))
                             p-hit (car hits))
-                      (if (> (distance p-s p-hit) (sr:tol 1e-3))
+                      (if (> (distance p-s p-hit) tolerance)
                         (progn
                           (setq ext-ln (vla-AddLine spc (vlax-3d-point p-hit) (vlax-3d-point p-s))
                                 was-lw (= (cdr (assoc 0 (entget cl-en))) "LWPOLYLINE"))
@@ -312,12 +313,12 @@
           )
           ;; Check End Point
           (setq p-e (vlax-curve-getEndPoint cl-en))
-          (if (not (vl-some '(lambda (c) (<= (distance p-e (vlax-curve-getClosestPointTo c p-e)) (sr:tol 1e-3))) old-cls))
+          (if (not (vl-some '(lambda (c) (<= (distance p-e (vlax-curve-getClosestPointTo c p-e)) tolerance)) old-cls))
             (progn
               (foreach ocl old-cls
                 (setq old-w (droad:get-width-xdata ocl def-w)
                       d     (distance p-e (vlax-curve-getClosestPointTo ocl p-e)))
-                (if (and (null near-e) (<= d (+ (* 0.5 old-w) 0.35)))
+                (if (and (null near-e) (<= d (+ (* 0.5 old-w) reach)))
                   (setq near-e (cons ocl old-w))
                 )
               )
@@ -332,7 +333,7 @@
                     (progn
                       (setq hits  (vl-sort (droad:flat-to-pts raw-int) '(lambda (a b) (< (distance p-e a) (distance p-e b))))
                             p-hit (car hits))
-                      (if (> (distance p-e p-hit) (sr:tol 1e-3))
+                      (if (> (distance p-e p-hit) tolerance)
                         (progn
                           (setq ext-ln (vla-AddLine spc (vlax-3d-point p-e) (vlax-3d-point p-hit))
                                 was-lw (= (cdr (assoc 0 (entget cl-en))) "LWPOLYLINE"))
@@ -522,7 +523,7 @@
                 vec-a (droad:unit-vec (mapcar '- other-a corner))
                 vec-b (droad:unit-vec (mapcar '- other-b corner))
                 cosine (apply '+ (mapcar '* vec-a vec-b)))
-          (if (and (equal (caddr other-a) (caddr other-b) 1e-8)
+          (if (and (equal (caddr other-a) (caddr other-b) (sr:tol 1e-8))
                    (< (abs cosine) 0.999999)
                    (setq tangent (* radius (sqrt (/ (+ 1.0 cosine) (- 1.0 cosine)))))
                    (< tangent (- (min (distance corner other-a) (distance corner other-b)) (sr:tol 1e-3))))
@@ -639,9 +640,9 @@
   (setq data (entget en) kind (cdr (assoc 0 data))
         start (vlax-curve-getStartPoint en)
         end (vlax-curve-getEndPoint en))
-  (and (> (vlax-curve-getDistAtParam en (vlax-curve-getEndParam en)) 1e-6)
+  (and (> (vlax-curve-getDistAtParam en (vlax-curve-getEndParam en)) (sr:tol 1e-6))
        (if (= kind "LINE")
-         (equal (caddr start) (caddr end) 1e-8)
+         (equal (caddr start) (caddr end) (sr:tol 1e-8))
          (equal (cdr (assoc 210 data)) '(0.0 0.0 1.0) 1e-8)))
 )
 
@@ -877,6 +878,11 @@
   (* meters (sr:unit-scale))
 )
 
+(defun sr:area-tol (square-meters / scale)
+  (setq scale (sr:unit-scale))
+  (* square-meters scale scale)
+)
+
 ;; --------------------------------------------------------------------------
 ;; Settings: values in meters (plot scale is a ratio). A drawing's values,
 ;; kept in the SMARTROAD_SETTINGS dictionary, override the user's defaults
@@ -1006,28 +1012,53 @@
     ("BRT" 3.5 1) ("Curb" 0.15 8) ("Walkway" 2.0 3)
     ("Rail" 1.435 6) ("TrackGap" 2.0 8) ("Platform" 3.0 5)))
 
-;; Use the plugin's display unit at the interface and DWG coordinates in geometry.
-(defun sr:number (label default allow-zero / value)
+;; Shared by the dialogs, command prompts and selection summaries.
+;; Preserve small nonzero values even in the largest supported units.
+(defun sr:format-number (value / magnitude text)
+  (setq magnitude (abs value))
+  (cond
+    ((= magnitude 0.0) "0")
+    ((or (< magnitude 1e-4) (>= magnitude 1e9)) (rtos value 1 8))
+    (T
+     (setq text (rtos value 2 8))
+     (if (vl-string-search "." text)
+       (vl-string-right-trim "." (vl-string-right-trim "0" text))
+       text)))
+)
+
+(defun sr:read-number (text)
+  (distof text (if (vl-string-search "E" (strcase text)) 1 2))
+)
+
+(defun sr:ask-length (label default allow-zero unit)
   (initget (if allow-zero 4 6))
-  (setq value (getreal (strcat "\n" label ", " (sr:display-unit)
-                               (if default (strcat " <" (rtos (sr:display-length default) 2 4) ">") "")
-                               ": ")))
-  (if value (* (sr:display-to-m value) (sr:unit-scale)) default)
+  (getreal (strcat "\n" label ", " unit
+                  (if default (strcat " <" (sr:format-number default) ">") "")
+                  ": "))
+)
+
+;; Prompts for ordinary geometry return DWG coordinates.
+(defun sr:number (label default allow-zero / units factor value)
+  (setq units (sr:units-for-drawing)
+        factor (sr:drawing-to-display-factor units)
+        value (sr:ask-length label (if default (* default factor)) allow-zero (cadr units)))
+  (if value (/ value factor) default)
 )
 
 (defun sr:length-summary (length)
-  (strcat (rtos (sr:display-length length) 2 4) " " (sr:display-unit))
+  (strcat (sr:display-text length) " " (sr:display-unit))
 )
 
 (defun sr:display-text (length)
-  (rtos (sr:display-length length) 2 8)
+  (sr:format-number (sr:display-length length))
 )
 
 ;; Keep CURRENT when text is unchanged to avoid losing precision to display rounding.
 (defun sr:tile-length (text current / value)
   (cond
     ((and current (equal text (sr:display-text current))) current)
-    ((setq value (distof text 2)) (* (sr:display-to-m value) (sr:unit-scale))))
+    ((setq value (sr:read-number text))
+     (/ value (sr:drawing-to-display-factor (sr:units-for-drawing)))))
 )
 
 (defun sr:preset-metres (group / option)
@@ -1101,7 +1132,7 @@
   (foreach side profile
     (setq text (strcat (if text "\nRight (" "\nLeft (") (sr:display-unit) "):"))
     (foreach band side
-      (setq text (strcat text " " (car band) " " (rtos (sr:display-length (cadr band)) 2 4))))
+      (setq text (strcat text " " (car band) " " (sr:display-text (cadr band)))))
     (princ (if side text (strcat text " (empty)")))
   )
 )
@@ -1348,9 +1379,12 @@
   (cadr (sr:units-for-drawing))
 )
 
-(defun sr:display-length (length / units)
-  (setq units (sr:units-for-drawing))
-  (* (/ length (sr:unit-factor (car units))) (sr:unit-factor (cadr units)))
+(defun sr:drawing-to-display-factor (units)
+  (/ (sr:unit-factor (cadr units)) (sr:unit-factor (car units)))
+)
+
+(defun sr:display-length (length)
+  (* length (sr:drawing-to-display-factor (sr:units-for-drawing)))
 )
 
 (defun sr:display-to-m (value)
@@ -1390,7 +1424,7 @@
         pt (vlax-curve-getPointAtDist axis middle)
         chord (mapcar '(lambda (x y) (* 0.5 (+ x y))) p q))
   (setq sag (distance pt chord))
-  (if (and sr:envelope (> sag 1e-12))
+  (if (and sr:envelope (> sag 0.0))
     (progn
       (setq radius (/ (+ (* sag sag) (expt (* 0.5 (distance p q)) 2)) (* 2.0 sag))
             sag (* sag (+ 1.0 (/ sr:envelope radius))))))
@@ -1426,7 +1460,7 @@
   (setq data (entget axis)
         center (cdr (assoc 10 data))
         radius (- (cdr (assoc 40 data)) offset))
-  (if (<= radius 1e-8)
+  (if (<= radius (sr:tol 1e-8))
     (progn (princ "\nA road boundary exceeds the inside radius of the alignment.") (exit)))
   (setq p (vlax-curve-getPointAtDist axis start)
         q (vlax-curve-getPointAtDist axis finish))
@@ -1453,15 +1487,17 @@
   (sr:miter-direction a b T)
 )
 
-(defun sr:sampled-offset-at (axis station offset / length pt before after a b direction)
+(defun sr:sampled-offset-at (axis station offset / length pt step tolerance before after a b direction)
   (setq length (sr:length axis)
         pt (vlax-curve-getPointAtDist axis station)
-        before (vlax-curve-getPointAtDist axis (max 0.0 (- station (sr:default 'sample-step))))
-        after (vlax-curve-getPointAtDist axis (min length (+ station (sr:default 'sample-step))))
-        a (if (equal before pt 1e-10) nil (droad:unit-vec (mapcar '- pt before)))
-        b (if (equal after pt 1e-10) nil (droad:unit-vec (mapcar '- after pt))))
+        step (sr:default 'sample-step)
+        tolerance (sr:tol 1e-10)
+        before (vlax-curve-getPointAtDist axis (max 0.0 (- station step)))
+        after (vlax-curve-getPointAtDist axis (min length (+ station step)))
+        a (if (not (equal before pt tolerance)) (droad:unit-vec (mapcar '- pt before)))
+        b (if (not (equal after pt tolerance)) (droad:unit-vec (mapcar '- after pt))))
   (cond
-    ((equal offset 0.0 1e-10) pt)
+    ((equal offset 0.0 tolerance) pt)
     ((setq direction (sr:offset-direction a b)) (mapcar '+ pt (srj:scaled direction offset)))
     ;; Existing edges from earlier versions used a clamped miter; match them when checking.
     ((not sr:strict-bends)
@@ -1477,7 +1513,7 @@
            (setq center (cdr (assoc 10 data)))
            (setq radius (cdr (assoc 40 data))))
     (progn
-      (if (<= (- radius offset) 1e-8)
+      (if (<= (- radius offset) (sr:tol 1e-8))
         (progn (princ "\nA road boundary exceeds the inside radius of the alignment.") (exit)))
       (setq point (vlax-curve-getPointAtDist axis station))
       (mapcar '(lambda (p c) (+ p (* (/ offset radius) (- c p)))) point center))
@@ -1502,7 +1538,7 @@
 
 (defun sr:section (axis start finish profile / exact stations edge layer sr:envelope)
   (setq sr:envelope (sr:profile-envelope profile))
-  (if (> (- finish start) 1e-6)
+  (if (> (- finish start) (sr:tol 1e-6))
     (progn
       (setq exact (and (not sr:previewing) (equal "ARC" (cdr (assoc 0 (entget axis))))))
       (if (not exact) (setq stations (sr:stations axis start finish)))
@@ -1538,7 +1574,7 @@
 
 (defun sr:transition (axis start finish first second / pairs edge stations ratio sr:envelope)
   (setq sr:envelope (max (sr:profile-envelope first) (sr:profile-envelope second)))
-  (if (> (- finish start) 1e-6)
+  (if (> (- finish start) (sr:tol 1e-6))
     (progn
       (setq pairs (append (sr:pair-bands (car first) (car second) 1.0)
                           (sr:pair-bands (cadr first) (cadr second) -1.0))
@@ -1554,8 +1590,8 @@
 )
 
 ;; A span is (start end profile optional-end-profile).
-(defun sr:spans (axis model / base cursor finish override begin end profile taper spans)
-  (setq base (car model) cursor 0.0 finish (sr:length axis))
+(defun sr:spans (axis model / base cursor finish override begin end profile taper spans tolerance)
+  (setq tolerance (sr:tol 1e-6) base (car model) cursor 0.0 finish (sr:length axis))
   (foreach override (cadr model)
     (setq begin (min finish (car override)) end (min finish (cadr override))
           profile (caddr override) taper (min (cadddr override) (* 0.5 (- end begin))))
@@ -1567,19 +1603,20 @@
               spans (cons (list (- end taper) end profile base) spans)
               cursor end))))
   (vl-remove-if
-    '(lambda (span) (<= (- (cadr span) (car span)) 1e-6))
+    '(lambda (span) (<= (- (cadr span) (car span)) tolerance))
     (reverse (cons (list cursor finish base nil) spans)))
 )
 
-(defun sr:profile-at-fraction (from to ratio / side sign pair inner offset bands profile)
+(defun sr:profile-at-fraction (from to ratio / side sign pair inner offset bands profile tolerance)
   (if (or (null to) (<= ratio 0.0)) from
     (if (>= ratio 1.0) to
       (progn
+        (setq tolerance (sr:tol 1e-10))
         (foreach sign '(1.0 -1.0)
           (setq side (if (> sign 0.0) 0 1) inner 0.0 bands nil)
           (foreach pair (sr:pair-bands (nth side from) (nth side to) sign)
             (setq offset (+ (* (- 1.0 ratio) (car pair)) (* ratio (cadr pair))))
-            (if (> (abs (- offset inner)) 1e-10)
+            (if (> (abs (- offset inner)) tolerance)
               (setq bands (cons (list (caddr pair) (abs (- offset inner))) bands)))
             (setq inner offset))
           (setq profile (cons (reverse bands) profile)))
@@ -1605,15 +1642,15 @@
   (reverse merged)
 )
 
-(defun sr:span-without-ranges (span ranges / start finish range end piece result)
-  (setq start (car span) finish (cadr span))
+(defun sr:span-without-ranges (span ranges / start finish range end piece result tolerance)
+  (setq start (car span) finish (cadr span) tolerance (sr:tol 1e-6))
   (foreach range (append (sr:merge-ranges ranges) (list (list finish finish)))
     (setq end (min finish (car range)))
-    (if (> (- end start) 1e-6)
+    (if (> (- end start) tolerance)
       (progn
         (setq piece (list start end (sr:profile-at-station span start)
                          (if (cadddr span) (sr:profile-at-station span end))))
-        (if (> start (+ (car span) 1e-6))
+        (if (> start (+ (car span) tolerance))
           (setq piece (append piece (list (car span)))))
         (setq result (cons piece result))))
     (setq start (max start (cadr range))))
@@ -1686,15 +1723,15 @@
   (cdadr (assoc -3 (entget entity '("SR-CORRIDOR-EDGE"))))
 )
 
-(defun sr:span-inventory (axis spans edges / signature entity data extent span groups entry valid)
-  (setq signature (sr:axis-signature axis) valid T)
+(defun sr:span-inventory (axis spans edges / signature entity data extent span groups entry valid tolerance)
+  (setq signature (sr:axis-signature axis) valid T tolerance (sr:tol 1e-8))
   (foreach entity edges
     (setq data (sr:edge-data entity)
           extent (mapcar 'cdr (vl-remove-if-not '(lambda (item) (= (car item) 1040)) data))
           span nil)
     (if (and (equal signature (cdr (assoc 1000 data))) (= (length extent) 2))
       (setq span (vl-some '(lambda (piece)
-                             (if (equal extent (list (car piece) (cadr piece)) 1e-8) piece))
+                             (if (equal extent (list (car piece) (cadr piece)) tolerance) piece))
                            spans)))
     (if span
       (if (setq entry (assoc span groups))
@@ -1945,7 +1982,7 @@
 (defun sr:confirm-station-limits (axis model / length section warning)
   (setq length (sr:length axis))
   (foreach section (cadr model)
-    (if (> (cadr section) (+ length 1e-6))
+    (if (> (cadr section) (+ length (sr:tol 1e-6)))
       (progn
         (setq warning T)
         (princ (strcat "\nSection " (sr:length-summary (car section)) " to " (sr:length-summary (cadr section))
@@ -2136,7 +2173,7 @@
     (progn
       (setq origin (trans origin 1 0) point (trans point 1 0)
             direction (list (- (car point) (car origin)) (- (cadr point) (cadr origin)) 0.0))
-      (if (> (distance '(0.0 0.0 0.0) direction) 1e-8)
+      (if (> (distance '(0.0 0.0 0.0) direction) (sr:tol 1e-8))
         (progn
           (setq direction (droad:unit-vec direction))
           (cond
@@ -2146,7 +2183,7 @@
              (progn (princ "\nSet FILLMODE to 1 and REGEN before painting.") (exit)))
            (setq width (sr:number "Crossing span across the road" (sr:default 'crossing-span) nil)
                  length (sr:number "Crossing depth along the road" (sr:default 'crossing-depth) nil)
-                 count (fix (/ width (sr:default 'crossing-pitch))))
+                 count (fix (+ (/ width (sr:default 'crossing-pitch)) 1e-10)))
            (if (or (< count 1) (> count 200))
              (progn
                (princ (strcat "\nCheck crossing dimensions and drawing units. Span "
@@ -2396,9 +2433,9 @@
            (droad:planar-center-p axis) (not (vlax-curve-isClosed axis))
            (setq at (sr:station-at-wcs axis origin) pick (sr:station-at-pick axis (cadr hit)))
            (setq position (vlax-curve-getPointAtDist axis at))
-           (equal (caddr position) (caddr origin) 1e-8)
+           (equal (caddr position) (caddr origin) (sr:tol 1e-8))
            (<= (distance position origin) tolerance)
-           (> (abs (- pick at)) 1e-6))
+           (> (abs (- pick at)) (sr:tol 1e-6)))
     (progn
       ;; Sample only the picked side so a vertex at the junction gives that segment's direction.
       (setq forward (> pick at)
@@ -2447,8 +2484,8 @@
        (setq fillet (srj:fillet corner u v radius)))
      (setq p (if fillet (car fillet) corner) q (if fillet (cadr fillet) corner))
      (if (and (or (<= radius 0.0) fillet)
-              (< (srj:dot (mapcar '- p a) u) (- (nth 4 first) 1e-6))
-              (< (srj:dot (mapcar '- q b) v) (- (nth 4 second) 1e-6)))
+              (< (srj:dot (mapcar '- p a) u) (- (nth 4 first) (sr:tol 1e-6)))
+              (< (srj:dot (mapcar '- q b) v) (- (nth 4 second) (sr:tol 1e-6))))
        (progn
          ;; Draw each arm at least past its tangent point, even when the pick was closer.
          (setq far-a (sr:local a u (srj:arm-extent first (srj:dot (mapcar '- p a) u)) 0.0)
@@ -2534,15 +2571,15 @@
       "  : text { key = \"units\"; width = 68; }"
       "  : row {"
       "    : boxed_column { label = \"Left of alignment\";"
-      "      : list_box { key = \"left\"; width = 32; height = 10; tabs = \"19\"; }"
+      "      : list_box { key = \"left\"; width = 35; height = 10; tabs = \"16\"; }"
       "    }"
       "    : boxed_column { label = \"Right of alignment\";"
-      "      : list_box { key = \"right\"; width = 32; height = 10; tabs = \"19\"; }"
+      "      : list_box { key = \"right\"; width = 35; height = 10; tabs = \"16\"; }"
       "    }"
       "  }"
       "  : row {"
       "    : popup_list { key = \"kind\"; label = \"Band type\"; width = 28; }"
-      "    : edit_box { key = \"width\"; label = \"Width\"; edit_width = 12; edit_limit = 24; }"
+      "    : edit_box { key = \"width\"; label = \"Width\"; edit_width = 16; edit_limit = 24; }"
       "  }"
       "  : row {"
       "    : button { key = \"add_left\"; label = \"Add Left\"; }"
@@ -2567,7 +2604,7 @@
 (defun sr:profile-ui-list (key bands / band)
   (start_list key)
   (foreach band bands
-    (add_list (strcat (car band) "\t" (rtos (sr:display-length (cadr band)) 2 4))))
+    (add_list (strcat (car band) "\t" (sr:display-text (cadr band)))))
   (end_list)
 )
 
@@ -2657,13 +2694,16 @@
         (sr:scale-profile profile (/ (sr:unit-scale) source-scale)))))
 )
 
-(defun sr:unit-popup (key unit allow-unspecified / index entry)
+(defun sr:unit-index (unit)
+  (itoa (- (length sr:units) (length (member (assoc unit sr:units) sr:units))))
+)
+
+(defun sr:unit-popup (key unit allow-unspecified / entry)
   (start_list key)
   (if allow-unspecified (add_list "Choose original unit..."))
   (foreach entry sr:units (add_list (strcat (cadr entry) " (" (car entry) ")")))
   (end_list)
-  (setq index (- (length sr:units) (length (member (assoc unit sr:units) sr:units))))
-  (set_tile key (if allow-unspecified "0" (itoa index)))
+  (set_tile key (if allow-unspecified "0" (sr:unit-index unit)))
 )
 
 (defun sr:profile-ui-template (action / key value profile record source index)
@@ -2717,10 +2757,10 @@
       (set_tile "kind" "0")
       (set_tile "units" (strcat "Bands are listed from the alignment outward. Widths are in " (sr:display-unit) "."))
       (sr:unit-popup "legacy_units" nil T)
-      (set_tile "width" (rtos (* (cadar sr:bands) (sr:unit-factor (sr:display-unit))) 2 8))
+      (set_tile "width" (sr:format-number (* (cadar sr:bands) (sr:unit-factor (sr:display-unit)))))
       (sr:profile-ui-refresh (if (car sr:ui-profile) 0 1)
                             (if (or (car sr:ui-profile) (cadr sr:ui-profile)) 0))
-      (action_tile "kind" "(set_tile \"width\" (rtos (* (cadr (nth (atoi $value) sr:bands)) (sr:unit-factor (sr:display-unit))) 2 8))")
+      (action_tile "kind" "(set_tile \"width\" (sr:format-number (* (cadr (nth (atoi $value) sr:bands)) (sr:unit-factor (sr:display-unit)))))")
       (action_tile "left" "(sr:profile-ui-pick 0 $value)")
       (action_tile "right" "(sr:profile-ui-pick 1 $value)")
       (action_tile "add_left" "(sr:profile-ui-edit \"add\" 0)")
@@ -2757,10 +2797,11 @@
       "  label = \"Smart Road - Settings\";"
       "  : popup_list { key = \"display\"; label = \"Input and display units\"; width = 25; }"
       "  : popup_list { key = \"geometry\"; label = \"Drawing coordinate units\"; width = 25; }"
-      "  : text { label = \"The coordinate unit gives the real length of one DWG coordinate unit.\"; }"
+      "  : text { label = \"Change input and display units to convert the values below.\"; }"
+      "  : text { label = \"Drawing coordinate units describe the real length of one DWG unit.\"; }"
       "  : toggle { key = \"confirm_geometry\"; label = \"Confirm coordinate units for existing geometry\"; }"
       "  : text { key = \"dimension_units\"; width = 86; }"
-      "  : list_box { key = \"items\"; width = 86; height = 20; tabs = \"42 56\"; }"
+      "  : list_box { key = \"items\"; width = 86; height = 20; tabs = \"42 62\"; }"
       "  : row {"
       "    : edit_box { key = \"value\"; label = \"Value\"; edit_width = 16; }"
       "    : button { key = \"set\"; label = \"&Set\"; }"
@@ -2782,13 +2823,23 @@
   (if (eq key 'plot-scale) 1.0 (sr:unit-factor unit))
 )
 
-(defun sr:settings-ui-row (item / key value)
-  (setq key (car item) value (cdr (assoc key sr:ui-settings)))
-  (strcat (cadr item) "\t" (rtos (* value (sr:settings-display-factor key sr:ui-display)) 2 4) "\t"
-          (if (equal value (sr:default-m key) 1e-9) (sr:setting-source key) "changed, not kept"))
+(defun sr:setting-text (key value unit)
+  (sr:format-number (* value (sr:settings-display-factor key unit)))
 )
 
-(defun sr:settings-ui-refresh (index / pair)
+(defun sr:setting-input (key text unit current / value)
+  (cond
+    ((equal text (sr:setting-text key current unit)) current)
+    ((setq value (sr:read-number text)) (/ value (sr:settings-display-factor key unit))))
+)
+
+(defun sr:settings-ui-row (item / key value)
+  (setq key (car item) value (cdr (assoc key sr:ui-settings)))
+  (strcat (cadr item) "\t" (sr:setting-text key value sr:ui-display) "\t"
+          (if (equal value (sr:default-m key)) (sr:setting-source key) "changed, not kept"))
+)
+
+(defun sr:settings-ui-refresh (index / item pair)
   (set_tile "dimension_units" (strcat "Dimensions in " sr:ui-display ". Plot scale is a ratio (1:N)."))
   (start_list "items")
   (foreach item sr:setting-items (add_list (sr:settings-ui-row item)))
@@ -2796,33 +2847,52 @@
   (setq sr:ui-index index)
   (set_tile "items" (itoa index))
   (setq pair (assoc (car (nth index sr:setting-items)) sr:ui-settings))
-  (set_tile "value" (rtos (* (cdr pair) (sr:settings-display-factor (car pair) sr:ui-display)) 2 8))
+  (set_tile "value" (sr:setting-text (car pair) (cdr pair) sr:ui-display))
   (mode_tile "confirm_geometry" (if (sr:settings-confirm-geometry-p) 0 1))
 )
 
-(defun sr:settings-ui-enter (/ key value)
+(defun sr:settings-ui-enter (/ key current text)
   (setq key (car (nth sr:ui-index sr:setting-items))
-        value (distof (get_tile "value") 2))
-  (sr:settings-ui-set (if value (/ value (sr:settings-display-factor key sr:ui-display))))
+        current (cdr (assoc key sr:ui-settings))
+        text (vl-string-trim " " (get_tile "value")))
+  (sr:settings-ui-set (sr:setting-input key text sr:ui-display current))
 )
 
 (defun sr:settings-ui-set (value / key)
   (setq key (car (nth sr:ui-index sr:setting-items)))
-  (if (and value (sr:setting-valid-p key value))
+  (if (sr:setting-valid-p key value)
     (progn
       (setq sr:ui-settings (subst (cons key (float value)) (assoc key sr:ui-settings) sr:ui-settings))
-      (sr:settings-ui-refresh sr:ui-index)
-      (set_tile "status" ""))
+      (set_tile "status" "")
+      T)
     (progn
       (set_tile "status" (if (caddr (nth sr:ui-index sr:setting-items))
                            "Enter a number of 0 or more." "Enter a number greater than 0."))
-      (mode_tile "value" 2)))
+      (mode_tile "value" 2)
+      nil))
+)
+
+(defun sr:settings-ui-select (tile index)
+  (if (sr:settings-ui-enter)
+    (progn
+      (cond
+        ((equal tile "display") (setq sr:ui-display (car (nth index sr:units))))
+        ((equal tile "geometry")
+         (setq sr:ui-geometry (car (nth index sr:units)))
+         (set_tile "confirm_geometry" "0"))
+        (T (setq sr:ui-index index)))
+      (sr:settings-ui-refresh sr:ui-index))
+    (set_tile tile
+      (cond
+        ((equal tile "display") (sr:unit-index sr:ui-display))
+        ((equal tile "geometry") (sr:unit-index sr:ui-geometry))
+        (T (itoa sr:ui-index)))))
 )
 
 ;; Pairs in the working set that differ from what BASE returns.
-(defun sr:settings-ui-differences (base / result)
+(defun sr:settings-ui-differences (base / pair result)
   (foreach pair sr:ui-settings
-    (if (not (equal (cdr pair) (apply base (list (car pair))) 1e-9))
+    (if (not (equal (cdr pair) (apply base (list (car pair)))))
       (setq result (cons pair result))))
   (reverse result)
 )
@@ -2833,12 +2903,14 @@
 
 (defun sr:settings-ui-keep (scope / pairs)
   (cond
+    ((not (sr:settings-ui-enter)) nil)
     ((equal scope "user")
      (if (setenv "SmartRoad_Units" (vl-prin1-to-string (list sr:ui-geometry sr:ui-display)))
        (progn
          (setq pairs (sr:settings-ui-differences 'sr:builtin-m))
-         (if (not (equal pairs (sr:read-user-settings) 1e-9))
+         (if (not (equal pairs (sr:read-user-settings)))
            (sr:write-user-settings pairs))
+         (sr:settings-ui-refresh sr:ui-index)
          (set_tile "status" "Saved unit presets and default dimensions for new drawings."))
        (set_tile "status" "Could not save your unit presets.")))
     ((and (sr:settings-confirm-geometry-p) (not (equal (get_tile "confirm_geometry") "1")))
@@ -2847,11 +2919,11 @@
      (set_tile "status" "Could not save the units in this drawing."))
     (T
      (setq pairs (sr:settings-ui-differences 'sr:inherited-m))
-     (if (not (equal pairs (sr:read-drawing-settings) 1e-9))
+     (if (not (equal pairs (sr:read-drawing-settings)))
        (sr:write-drawing-settings pairs))
      (set_tile "confirm_geometry" "0")
+     (sr:settings-ui-refresh sr:ui-index)
      (set_tile "status" (strcat "This drawing keeps its units and " (itoa (length pairs)) " dimension override(s)."))))
-  (sr:settings-ui-refresh sr:ui-index)
 )
 
 (defun sr:run-settings-dialog (path / sr:ui-index)
@@ -2866,11 +2938,12 @@
       (sr:unit-popup "display" sr:ui-display nil)
       (sr:unit-popup "geometry" sr:ui-geometry nil)
       (sr:settings-ui-refresh 0)
-      (action_tile "display" "(setq sr:ui-display (car (nth (atoi $value) sr:units))) (sr:settings-ui-refresh sr:ui-index)")
-      (action_tile "geometry" "(setq sr:ui-geometry (car (nth (atoi $value) sr:units))) (set_tile \"confirm_geometry\" \"0\") (sr:settings-ui-refresh sr:ui-index)")
-      (action_tile "items" "(sr:settings-ui-refresh (atoi $value)) (set_tile \"status\" \"\")")
-      (action_tile "set" "(sr:settings-ui-enter)")
-      (action_tile "reset" "(sr:settings-ui-set (sr:builtin-m (car (nth sr:ui-index sr:setting-items))))")
+      (action_tile "display" "(sr:settings-ui-select \"display\" (atoi $value))")
+      (action_tile "geometry" "(sr:settings-ui-select \"geometry\" (atoi $value))")
+      (action_tile "items" "(sr:settings-ui-select \"items\" (atoi $value))")
+      (action_tile "set" "(if (sr:settings-ui-enter) (sr:settings-ui-refresh sr:ui-index))")
+      (action_tile "reset"
+        "(sr:settings-ui-set (sr:builtin-m (car (nth sr:ui-index sr:setting-items)))) (sr:settings-ui-refresh sr:ui-index)")
       (action_tile "factory"
         "(setq sr:ui-settings (mapcar '(lambda (item) (cons (car item) (sr:builtin-m (car item)))) sr:setting-items)) (sr:settings-ui-refresh sr:ui-index) (set_tile \"status\" \"Built-in values loaded. Keep them in the drawing or save them as your defaults.\")")
       (action_tile "drawing" "(sr:settings-ui-keep \"drawing\")")
@@ -2886,21 +2959,22 @@
   (princ (strcat "\nSmart Road settings (dimensions in " unit "; plot scale as 1:N):"))
   (foreach item sr:setting-items
     (princ (strcat "\n  " (cadr item) ": "
-                   (rtos (* (sr:default-m (car item)) (sr:settings-display-factor (car item) unit)) 2 4)
+                   (sr:setting-text (car item) (sr:default-m (car item)) unit)
                    " [" (sr:setting-source (car item)) "]")))
 )
 
-(defun sr:settings-command-units (/ old geometry display)
-  (setq old (sr:read-drawing-units)
-        geometry (sr:unit-keyword "Drawing coordinate unit" (if (or old (not (entlast))) sr:ui-geometry))
-        display (if geometry (sr:unit-keyword "Input and display unit" sr:ui-display)))
+(defun sr:settings-command-units (/ display geometry)
+  (setq display (sr:unit-keyword "Input and display unit" sr:ui-display)
+        geometry (if display
+                   (sr:unit-keyword "Drawing coordinate unit"
+                     (if (or (sr:read-drawing-units) (not (entlast))) sr:ui-geometry))))
   (if (and geometry display)
     (progn
       (initget "Yes No")
-      (if (equal "Yes" (getkword "\nSave these units in the DWG? Coordinates stay as drawn. [Yes/No] <No>: "))
-        (princ (if (sr:write-drawing-units geometry display)
-                 "\nSmart Road units saved in the drawing."
-                 "\nCould not save the units in this drawing.")))))
+      (if (equal "Yes" (getkword "\nSave these Smart Road units in the DWG? [Yes/No] <No>: "))
+        (if (sr:write-drawing-units geometry display)
+          (sr:print-settings)
+          (princ "\nCould not save the units in this drawing.")))))
 )
 
 (defun c:SRSETTINGS (/ path sr:ui-file sr:ui-dcl-id sr:ui-settings sr:ui-geometry sr:ui-display units result)
@@ -3115,7 +3189,7 @@ Could not save the corridor data on alignment "
            (setq second-pick (getpoint first-pick "\nPick the end of the section: "))
            (setq first (sr:station-at-pick axis first-pick))
            (setq last (sr:station-at-pick axis second-pick)))
-    (if (> (abs (- first last)) 1e-6)
+    (if (> (abs (- first last)) (sr:tol 1e-6))
       (list (min first last) (max first last))
       (progn (princ "\nPick two points at different distances along the alignment.") nil)))
 )
@@ -3249,12 +3323,12 @@ Could not save the corridor data on alignment "
     (mapcar '+ a (srj:scaled u (/ (srj:cross (mapcar '- c a) v) denom))))
 )
 
-(defun srj:closest-segment (points pick / previous next delta len2 ratio closest gap best index)
-  (setq index 0 previous (car points))
+(defun srj:closest-segment (points pick / previous next delta len2 ratio closest gap best index tolerance)
+  (setq index 0 previous (car points) tolerance (sr:area-tol 1e-12))
   (foreach next (cdr points)
     (setq delta (mapcar '- next previous)
           len2 (srj:dot delta delta))
-    (if (> len2 1e-12)
+    (if (> len2 tolerance)
       (progn
         (setq ratio (max 0.0 (min 1.0 (/ (srj:dot (mapcar '- pick previous) delta) len2)))
               closest (mapcar '+ previous (srj:scaled delta ratio))
@@ -3328,11 +3402,11 @@ Could not save the corridor data on alignment "
         length (distance first second)
         side (- (srj:dot (mapcar '- pick first) ray) station))
   (cond
-    ((<= (abs side) 1e-6) nil)
+    ((<= (abs side) (sr:tol 1e-6)) nil)
     ((< side 0.0)
-     (if (or (<= station (+ length 1e-6)) (= index (- (length points) 2)))
+     (if (or (<= station (+ length (sr:tol 1e-6))) (= index (- (length points) 2)))
        (list index T (srj:scaled ray -1.0) station (max 0.0 (- station length)))))
-    ((or (>= station -1e-6) (= index 0))
+    ((or (>= station (- (sr:tol 1e-6))) (= index 0))
      (list index nil ray (- length station) (max 0.0 (- station)))))
 )
 
@@ -3346,12 +3420,12 @@ Could not save the corridor data on alignment "
   (if (cadr side)
     (progn
       (setq retained (srj:prefix points (1+ (car side))))
-      (if (equal endpoint (nth (1- (length retained)) retained) 1e-6)
+      (if (equal endpoint (nth (1- (length retained)) retained) (sr:tol 1e-6))
         retained
         (append retained (list endpoint))))
     (progn
       (setq retained (sr:drop (1+ (car side)) points))
-      (if (equal endpoint (car retained) 1e-6)
+      (if (equal endpoint (car retained) (sr:tol 1e-6))
         retained
         (cons endpoint retained))))
 )
@@ -3379,7 +3453,7 @@ Could not save the corridor data on alignment "
       (setq maximum (* (min (cadddr first-side) (cadddr second-side))
                        (sqrt (/ (- 1.0 dot) (+ 1.0 dot))))
             radius (sr:number "Corner radius, 0 for square" 0.0 T))
-      (while (and (> radius 0.0) (>= radius (- maximum 1e-6)))
+      (while (and (> radius 0.0) (>= radius (- maximum (sr:tol 1e-6))))
         (princ (strcat "\nUse a smaller radius than " (sr:length-summary maximum) " for these segments."))
         (setq radius (sr:number "Corner radius, 0 for square" 0.0 T)))
       radius)
@@ -3410,10 +3484,10 @@ Could not save the corridor data on alignment "
     (progn
       (setq axis (car edge) at (vlax-curve-getDistAtPoint axis (vlax-curve-getClosestPointTo axis corner))
             pick (vlax-curve-getDistAtPoint axis (nth 3 edge)))
-      (if (and at pick (> (abs (- pick at)) 1e-6))
+      (if (and at pick (> (abs (- pick at)) (sr:tol 1e-6)))
         (progn
           (setq lo (if (< pick at) 0.0 at) hi (if (< pick at) at (sr:length axis)))
-          (if (> (- hi lo) 1e-6)
+          (if (> (- hi lo) (sr:tol 1e-6))
             (mapcar '(lambda (station) (vlax-curve-getPointAtDist axis station))
                     (sr:stations axis lo hi))))))
     (if (setq at (srj:side (caddr edge) (nth 3 edge) corner))
@@ -3556,7 +3630,7 @@ Could not save the corridor data on alignment "
     ((eq (car first) (car second))
      (princ "\nPick two different road edges.") nil)
     ((or (srj:arc-edge-p first) (srj:arc-edge-p second)) (srj:curve-plan first second))
-    ((not (equal (caddr (cadr a)) (caddr (cadr b)) 1e-8))
+    ((not (equal (caddr (cadr a)) (caddr (cadr b)) (sr:tol 1e-8)))
      (princ "\nBoth edges must be at the same elevation.") nil)
     ((not (setq corner (srj:intersection (cadr a) (caddr a) (cadr b) (caddr b))))
      (princ "\nThe picked straight segments are parallel or collinear.") nil)
@@ -3637,15 +3711,15 @@ Could not save the corridor data on alignment "
 
 ;; Replace only the cuts on the ends that moved. An unchanged offset
 ;; endpoint can project away from its old station at a bend, so keep its tag.
-(defun srj:replace-trim-ranges (extent prior low high / start finish range result)
-  (setq start (car extent) finish (cadr extent))
+(defun srj:replace-trim-ranges (extent prior low high / start finish range result tolerance)
+  (setq start (car extent) finish (cadr extent) tolerance (sr:tol 1e-6))
   (foreach range prior
-    (if (and (not (and low (<= (car range) (+ start 1e-6))))
-             (not (and high (>= (cadr range) (- finish 1e-6)))))
+    (if (and (not (and low (<= (car range) (+ start tolerance))))
+             (not (and high (>= (cadr range) (- finish tolerance)))))
       (setq result (cons range result))))
-  (if (and low (> (min low finish) (+ start 1e-6)))
+  (if (and low (> (min low finish) (+ start tolerance)))
     (setq result (cons (list start (min low finish)) result)))
-  (if (and high (< (max high start) (- finish 1e-6)))
+  (if (and high (< (max high start) (- finish tolerance)))
     (setq result (cons (list (max high start) finish) result)))
   (sr:merge-ranges result)
 )
@@ -3659,14 +3733,14 @@ Could not save the corridor data on alignment "
             source (handent (cdr (assoc 1005 (nth 4 edge))))
             start-point (if (srj:arc-edge-p edge) (vlax-curve-getStartPoint (car edge)) (car (caddr edge)))
             end-point (if (srj:arc-edge-p edge) (vlax-curve-getEndPoint (car edge)) (last (caddr edge)))
-            start-changed (not (equal start-point (car points) 1e-6))
-            end-changed (not (equal end-point (last points) 1e-6)))
+            start-changed (not (equal start-point (car points) (sr:tol 1e-6)))
+            end-changed (not (equal end-point (last points) (sr:tol 1e-6))))
       (cond
         ((or (not source) (member extent ranges)) (list extent))
         ((not (or start-changed end-changed)) ranges)
         ((and (setq start-station (sr:station-at-wcs source start-point)
                     end-station (sr:station-at-wcs source end-point))
-              start-station (not (equal start-station end-station 1e-6)))
+              start-station (not (equal start-station end-station (sr:tol 1e-6))))
          (setq reverse-order (> start-station end-station))
          (if start-changed (setq start-station (sr:station-at-wcs source (car points))))
          (if end-changed (setq end-station (sr:station-at-wcs source (last points))))
@@ -3743,9 +3817,9 @@ Could not save the corridor data on alignment "
 )
 
 (defun srj:preview (plan / corner height size)
-  (if (> (nth 4 plan) 1e-6)
+  (if (> (nth 4 plan) (sr:tol 1e-6))
     (princ (strcat "\nThe corner is " (sr:length-summary (nth 4 plan)) " beyond the first edge.")))
-  (if (> (nth 5 plan) 1e-6)
+  (if (> (nth 5 plan) (sr:tol 1e-6))
     (princ (strcat "\nThe corner is " (sr:length-summary (nth 5 plan)) " beyond the second edge.")))
   (srj:draw-preview (car plan))
   (srj:draw-preview (cadr plan))
@@ -3957,19 +4031,20 @@ Could not save the corridor data on alignment "
      (* (- (cadr b) (cadr a)) (- (car c) (car a))))
 )
 
-(defun sr:strip-cell-area (a b c d sign / x y)
+(defun sr:strip-cell-area (a b c d sign limit / x y)
   (setq x (* sign (sr:cross-product a b c))
         y (* sign (sr:cross-product a c d)))
-  (if (or (< x -1e-8) (< y -1e-8))
+  (if (or (< x limit) (< y limit))
     (setq x (* sign (sr:cross-product a b d))
           y (* sign (sr:cross-product b c d))))
-  (if (and (>= x -1e-8) (>= y -1e-8))
+  (if (and (>= x limit) (>= y limit))
     (* 0.5 (max 0.0 (+ x y))))
 )
 
-(defun sr:outline-simple-p (points / first previous edges i a b x y pending other end ok tolerance)
+(defun sr:outline-simple-p (points / first previous edges i a b x y pending other end ok tolerance cross-tolerance)
   ;; Sort by the left edge of each segment so distant pairs are skipped.
-  (setq first (car points) previous first i 0 ok T tolerance (sr:tol 1e-8))
+  (setq first (car points) previous first i 0 ok T
+        tolerance (sr:tol 1e-8) cross-tolerance (sr:area-tol 1e-10))
   (foreach b (append (cdr points) (list first))
     (if (not (equal previous b tolerance))
       (setq edges (cons (list (min (car previous) (car b)) i previous b) edges)
@@ -3986,23 +4061,24 @@ Could not save the corridor data on alignment "
                (<= (min (cadr a) (cadr b)) (max (cadr x) (cadr y)))
                (<= (min (cadr x) (cadr y)) (max (cadr a) (cadr b)))
                (or (inters a b x y T)
-                   (and (equal 0.0 (sr:cross-product a b x) 1e-10)
-                        (equal 0.0 (sr:cross-product a b y) 1e-10))))
+                   (and (equal 0.0 (sr:cross-product a b x) cross-tolerance)
+                        (equal 0.0 (sr:cross-product a b y) cross-tolerance))))
         (setq ok nil))
       (setq pending (cdr pending)))
     (setq edges (cdr edges)))
   ok
 )
 
-(defun sr:strip-area (inner outer sign / area cell valid)
+(defun sr:strip-area (inner outer sign / area cell valid limit)
   (setq area 0.0 valid (and (cdr inner) (= (length inner) (length outer))
-                            (sr:outline-simple-p (append inner (reverse outer)))))
+                            (sr:outline-simple-p (append inner (reverse outer))))
+        limit (- (sr:area-tol 1e-8)))
   (while (and valid (cdr inner))
-    (setq cell (sr:strip-cell-area (car inner) (cadr inner) (cadr outer) (car outer) sign))
+    (setq cell (sr:strip-cell-area (car inner) (cadr inner) (cadr outer) (car outer) sign limit))
     (if (numberp cell)
       (setq area (+ area cell) inner (cdr inner) outer (cdr outer))
       (setq valid nil)))
-  (if (and valid (> area 1e-12)) area)
+  (if (and valid (> area (sr:area-tol 1e-12))) area)
 )
 
 (defun sr:offset-vertices (axis stations start finish start-offset finish-offset / ratio)
@@ -4021,6 +4097,7 @@ Could not save the corridor data on alignment "
 
 (defun sr:legacy-stations (axis start finish / kind param distance step stations)
   (setq kind (cdr (assoc 0 (entget axis)))
+        ;; Older releases sampled at a minimum of 0.5 raw DWG units.
         step (max 0.5 (/ (- finish start) 600.0))
         stations (list start finish))
   (if (not (equal kind "LINE"))
@@ -4041,12 +4118,12 @@ Could not save the corridor data on alignment "
 (defun sr:linear-corners (points / corners pt a b direction len along)
   (foreach pt points
     (setq b (car corners) a (cadr corners))
-    (if (and a (> (setq len (distance a pt)) 1e-9))
+    (if (and a (> (setq len (distance a pt)) (sr:tol 1e-9)))
       (progn
         (setq direction (mapcar '- pt a)
               along (/ (srj:dot direction (mapcar '- b a)) (* len len)))
         (if (and (<= 0.0 along 1.0)
-                 (equal b (sr:interpolate a pt along) 1e-7))
+                 (equal b (sr:interpolate a pt along) (sr:tol 1e-7)))
           (setq corners (cdr corners)))))
     (setq corners (cons pt corners)))
   (reverse corners)
@@ -4067,20 +4144,21 @@ Could not save the corridor data on alignment "
     candidates)
 )
 
-(defun sr:matching-arc (axis start finish pair expected candidates / center radius length)
+(defun sr:matching-arc (axis start finish pair expected candidates / center radius length tolerance)
   (setq center (cdr (assoc 10 (entget axis))) radius (cdr (assoc 40 (entget axis))))
-  (if (and radius (equal (car pair) (cadr pair) 1e-10))
+  (if (and radius (equal (car pair) (cadr pair) (sr:tol 1e-10)))
     (progn
-      (setq length (* (- finish start) (/ (- radius (car pair)) radius)))
+      (setq length (* (- finish start) (/ (- radius (car pair)) radius))
+            tolerance (sr:tol 1e-6))
       (vl-some '(lambda (entry / data entity)
         (setq entity (car entry) data (entget entity))
         (if (and (equal (cadr entry) (caddr pair)) (equal "ARC" (cdr (assoc 0 data)))
-                 (equal center (cdr (assoc 10 data)) 1e-6)
-                 (equal (- radius (car pair)) (cdr (assoc 40 data)) 1e-6)
+                 (equal center (cdr (assoc 10 data)) tolerance)
+                 (equal (- radius (car pair)) (cdr (assoc 40 data)) tolerance)
                  (or (not (assoc 210 data)) (equal '(0.0 0.0 1.0) (cdr (assoc 210 data)) 1e-8))
-                 (equal length (sr:length entity) 1e-6)
-                 (equal (car expected) (car (caddr entry)) 1e-6)
-                 (equal (last expected) (last (caddr entry)) 1e-6))
+                 (equal length (sr:length entity) tolerance)
+                 (equal (car expected) (car (caddr entry)) tolerance)
+                 (equal (last expected) (last (caddr entry)) tolerance))
           entry)) candidates)))
 )
 
@@ -4209,8 +4287,8 @@ Could not save the corridor data on alignment "
 
 (defun sr:style-solid (points layer / point unique)
   (foreach point points
-    (if (not (equal point (car unique) 1e-8)) (setq unique (cons point unique))))
-  (if (equal (car unique) (car points) 1e-8) (setq unique (cdr unique)))
+    (if (not (equal point (car unique) (sr:tol 1e-8))) (setq unique (cons point unique))))
+  (if (equal (car unique) (car points) (sr:tol 1e-8)) (setq unique (cdr unique)))
   (if (>= (length unique) 3)
     (sr:style-solid-loops
       (list (mapcar '(lambda (point) (cons point 0.0)) (reverse unique))) layer))
@@ -4293,11 +4371,12 @@ Could not save the corridor data on alignment "
         ((member kind '("Bus" "BRT")) '("TRANSIT" 149 79 63)))
 )
 
-(defun sr:style-dash-ranges (start finish dash gap / period base first last ranges)
-  (setq period (+ dash gap) base (* period (fix (/ start period))))
+(defun sr:style-dash-ranges (start finish dash gap / period base first last ranges tolerance)
+  (setq period (+ dash gap) base (* period (fix (/ start period)))
+        tolerance (sr:tol 1e-6))
   (while (< base finish)
     (setq first (max start base) last (min finish (+ base dash)))
-    (if (> (- last first) 1e-6) (setq ranges (cons (list first last) ranges)))
+    (if (> (- last first) tolerance) (setq ranges (cons (list first last) ranges)))
     (setq base (+ base period)))
   (reverse ranges)
 )
@@ -4316,7 +4395,7 @@ Could not save the corridor data on alignment "
             previous (assoc (list origin offset yellow) sr:dash-phases)
             total (if previous (cdr previous) 0.0)
             data (entget axis))
-      (if (and (equal "ARC" (cdr (assoc 0 data))) (equal first last 1e-10))
+      (if (and (equal "ARC" (cdr (assoc 0 data))) (equal first last (sr:tol 1e-10)))
         (setq data (cdr (assoc 40 data))
               total (+ total (* (- start origin) (/ (- data first) data))))
         (progn
@@ -4333,13 +4412,13 @@ Could not save the corridor data on alignment "
         key (list start first yellow) previous (assoc key sr:dash-phases)
         base (if previous (cdr previous) (sr:style-dash-prelude axis start finish first last yellow))
         total base)
-  (if (and axis (equal first last 1e-10) (equal "ARC" (cdr (assoc 0 (entget axis)))))
+  (if (and axis (equal first last (sr:tol 1e-10)) (equal "ARC" (cdr (assoc 0 (entget axis)))))
     (setq radius (cdr (assoc 40 (entget axis))) factor (/ (- radius first) radius)))
   (setq lengths stations)
   (while (cdr points)
     (setq a (car points) b (cadr points)
           len (if factor (* factor (- (cadr lengths) (car lengths))) (distance a b)))
-    (if (> len 1e-10)
+    (if (> len (* scale 1e-10))
       (setq pieces (cons (list total (+ total len) a b) pieces) total (+ total len)))
     (setq points (cdr points) lengths (cdr lengths)))
   (setq sr:dash-phases (cons (cons (list finish last yellow) total) sr:dash-phases)
@@ -4446,8 +4525,8 @@ Could not save the corridor data on alignment "
 
 ;; Both sides of a taper are linear in station. Testing both ends bounds the stripe throughout.
 (defun sr:stripe-fits-p (offset inner outer half)
-  (and (>= (- offset half) (- (min inner outer) 1e-8))
-       (<= (+ offset half) (+ (max inner outer) 1e-8)))
+  (and (>= (- offset half) (- (min inner outer) (sr:tol 1e-8)))
+       (<= (+ offset half) (+ (max inner outer) (sr:tol 1e-8))))
 )
 
 (defun sr:bounded-stripe (axis stations start finish first last dashed yellow bounds-from bounds-to half)
@@ -4646,10 +4725,9 @@ Could not save the corridor data on alignment "
         (sr:style-dimension-input "Clear gap between double stripes" (cadddr dimensions)))
 )
 
-(defun sr:style-dimension-input (label current / value)
-  (initget 6)
-  (setq value (getreal (strcat "\n" label ", " (sr:display-unit) " <"
-                               (rtos (* current (sr:unit-factor (sr:display-unit))) 2 4) ">: ")))
+(defun sr:style-dimension-input (label current / unit value)
+  (setq unit (sr:display-unit)
+        value (sr:ask-length label (* current (sr:unit-factor unit)) nil unit))
   (if value (sr:display-to-m value) current)
 )
 
@@ -4876,9 +4954,9 @@ Could not save the corridor data on alignment "
         length (distance nose midpoint)
         main-side (mapcar '- main-tip nose)
         ramp-side (mapcar '- ramp-tip nose))
-  (if (and (> length 1e-8)
-           (> (distance nose main-tip) 1e-8)
-           (> (distance nose ramp-tip) 1e-8)
+  (if (and (> length (sr:tol 1e-8))
+           (> (distance nose main-tip) (sr:tol 1e-8))
+           (> (distance nose ramp-tip) (sr:tol 1e-8))
            (< (abs (srj:dot (droad:unit-vec main-side) (droad:unit-vec ramp-side)))
               (- 1.0 1e-12))
            (>= spacing (/ length 500.0)))
@@ -5518,7 +5596,7 @@ Could not save the corridor data on alignment "
                         / start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
   (if (setq start (getpoint "\nStart of alignment: "))
     (progn
-      (setq start (trans start 1 0) end start tolerance (max 1e-6 (sr:tol 1e-6)))
+      (setq start (trans start 1 0) end start tolerance (sr:tol 1e-6))
       (princ "\nClick to add segments. [A]rc/[L]ine, [P]rofile, Backspace to remove, Enter to review, Esc to cancel.")
       (while (not done)
         (setq event (grread T 15 0) key (cadr event))

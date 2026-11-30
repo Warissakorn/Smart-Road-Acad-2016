@@ -62,7 +62,34 @@
       nil))
 )
 
-(defun srsmoke:units (geometry scale / lane insunits)
+(defun srsmoke:settings-units (/ unit item key metres expected text actual)
+  (foreach unit sr:units
+    (foreach item sr:setting-items
+      (setq key (car item) metres (sr:builtin-m key)
+            expected (if (eq key 'plot-scale) metres (* metres (caddr unit)))
+            text (sr:setting-text key metres (car unit))
+            actual (sr:read-number text))
+      (srsmoke:check (strcat "display " (vl-symbol-name key) " in " (car unit))
+        (and actual (equal (/ actual expected) 1.0 1e-4)) T)
+      (srsmoke:check (strcat "unedited value " (vl-symbol-name key) " in " (car unit))
+        (equal (sr:setting-input key text (car unit) metres) metres) T)))
+  (foreach item '((marking-width "120") (marking-dash "3000") (marking-gap "6000")
+                  (marking-double-gap "120") (plot-scale "1000"))
+    (srsmoke:check (strcat "millimetre settings text for " (vl-symbol-name (car item)))
+      (sr:setting-text (car item) (sr:builtin-m (car item)) "mm") (cadr item)))
+  (srsmoke:check "typed metre setting carried into millimetres"
+    (sr:setting-text 'marking-width (sr:setting-input 'marking-width "0.175" "m" 0.12) "mm") "175")
+  (srsmoke:check "typed millimetre setting carried into metres"
+    (sr:setting-text 'marking-gap (sr:setting-input 'marking-gap "4500" "mm" 6.0) "m") "4.5")
+  (srsmoke:check "zero allowed for corner radius"
+    (sr:setting-valid-p 'junction-radius (sr:setting-input 'junction-radius "0" "mm" 2.0)) T)
+  (srsmoke:check "non-numeric length rejected"
+    (sr:setting-input 'marking-width "bad" "mm" 0.12) nil)
+  (srsmoke:check "scientific notation accepted for small lengths"
+    (equal (* 1e12 (sr:setting-input 'marking-width "5E-12" "m" 0.12)) 5.0 1e-9) T)
+)
+
+(defun srsmoke:units (geometry scale / lane insunits *droad-unit-scale* *droad-width* *droad-fillet*)
   (sr:write-drawing-units geometry "m")
   (srsmoke:check "drawing units round trip" (sr:read-drawing-units) (list geometry "m"))
   (foreach insunits '(0 2 4 6)
@@ -82,7 +109,13 @@
   (srsmoke:check "center linetype scale compensates for LTSCALE"
     (* 1000.0 (droad:center-ltscale)) (/ (* 50.8 scale) (cdr (assoc 40 (tblsearch "LTYPE" "CENTER")))))
   (srsmoke:check "drawn length displayed in meters" (sr:display-length (* 3.5 scale)) 3.5)
+  (droad:sync-units)
+  (setq *droad-width* (* 6.75 scale) *droad-fillet* (* 1.75 scale))
   (sr:write-drawing-units geometry "mm")
+  (droad:sync-units)
+  (srsmoke:check "one metre displayed in millimetres" (sr:length-summary scale) "1000 mm")
+  (srsmoke:check "DROAD width survives a display change" (sr:display-text *droad-width*) "6750")
+  (srsmoke:check "DROAD radius survives a display change" (sr:display-text *droad-fillet*) "1750")
   (srsmoke:check "display unit in millimeters" (sr:display-unit) "mm")
   (srsmoke:check "display length in millimeters" (sr:display-length (* 3.5 scale)) 3500.0)
   (srsmoke:check "display to meters" (sr:display-to-m 3500.0) 3.5)
@@ -90,6 +123,11 @@
   (srsmoke:check "unchanged dialog text preserves stored precision"
     (sr:tile-length (sr:display-text (/ scale 3.0)) (/ scale 3.0)) (/ scale 3.0))
   (srsmoke:check "display change preserves drawing width" (sr:default 'road-width) (* 7.0 scale))
+  (sr:write-drawing-units geometry "pc")
+  (srsmoke:check "nonzero road dimensions display in parsecs"
+    (equal (/ (sr:tile-length (sr:display-text scale) nil) scale) 1.0 1e-8) T)
+  (sr:write-drawing-units geometry "m")
+  (srsmoke:check "switching back restores the original display" (sr:length-summary scale) "1 m")
 )
 
 (defun c:SRSMOKECHECK (/ *error* doc insunits ltscale saved user user-checked undo sr:settings-cache)
@@ -115,6 +153,7 @@
        (princ "\nCENTER linetype could not be loaded; linetype checks will fail."))
      (srsmoke:check "all legacy physical unit choices retained" (length sr:units) 21)
      (srsmoke:check "mile unit factor" (sr:unit-factor "mi") (/ 1.0 1609.344))
+     (srsmoke:settings-units)
      (srsmoke:units "m" 1.0)
      (srsmoke:units "mm" 1000.0)
      (srsmoke:units "ft" (/ 1.0 0.3048))
@@ -294,7 +333,7 @@
 )
 
 (defun c:SRSMOKESTYLE (/ axis owner scale profile widened model dimensions previous center divider entity extent
-                        arc record sr:new sr:settings-cache)
+                        units double data offsets arc record sr:new sr:settings-cache)
   (cond
     ((or (/= "Model" (getvar "CTAB")) (ssget "_X" '((410 . "Model"))))
      (princ "\nRun in the Model tab of a new blank test drawing."))
@@ -320,8 +359,11 @@
          (srsmoke:check "one divider on base corridor" (length divider) 1)
          (srsmoke:check-dashed-entity (car center) dimensions scale)
          (srsmoke:check-dashed-entity (car divider) dimensions scale)
-         (setq previous (append center divider))
-         (if (srsmoke:check "rebuild corridor with tapers" (sr:build axis model) T)
+         (setq previous (append center divider) units (sr:read-drawing-units))
+         (sr:write-drawing-units (car units) (if (equal (cadr units) "mm") "m" "mm"))
+         (srsmoke:check "stripe dimensions survive a display change" (sr:style-dimensions (car center)) dimensions)
+         (srsmoke:check-dashed-entity (car center) dimensions scale)
+         (if (srsmoke:check "rebuild corridor with tapers after changing display units" (sr:build axis model) T)
            (progn
              (setq center (srsmoke:dashed-markings owner "SR-MARK-YELLOW")
                    divider (srsmoke:dashed-markings owner "SR-MARK-WHITE"))
@@ -345,6 +387,21 @@
            (setq extent (sr:extent (cdadr (assoc -3 (entget entity '("SR-ROAD-STYLE"))))))
            (srsmoke:check "marking does not bridge the excluded interval"
              (or (<= (cadr extent) (* 45.0 scale)) (>= (car extent) (* 55.0 scale))) T))))
+     (setq double (srsmoke:line 0.0 30.0 100.0 30.0 scale "SR-TEST-MARKINGS"))
+     (if (srsmoke:check "build double-stripe corridor" (sr:quick-build (list double) profile "DoubleYellow" dimensions) T)
+       (progn
+         (setq owner (cdr (assoc 5 (entget double))))
+         (foreach entity (sr:style-owned owner)
+           (setq data (entget entity))
+           (if (equal (cdr (assoc 8 data)) "SR-MARK-YELLOW")
+             (progn
+               (setq offsets (cons (caddr (assoc 10 data)) offsets))
+               (srsmoke:check "double-stripe width" (cdr (assoc 43 data)) (* (car dimensions) scale)))))
+         (if (srsmoke:check "two solid yellow stripes" (length offsets) 2)
+           (srsmoke:check "clear gap between double stripes"
+             (- (abs (- (car offsets) (cadr offsets))) (* (car dimensions) scale))
+             (* (cadddr dimensions) scale)))))
+     (if units (sr:write-drawing-units (car units) (cadr units)))
      (setq arc (sr:arc (list 0.0 (* -100.0 scale) 0.0) (* 40.0 scale)
                        0.0 (/ pi 2.0) (sr:layer "SR-TEST-MARKINGS-ARC" 4)))
      (if (srsmoke:check "build ARC corridor" (sr:quick-build (list arc) profile "YellowDash" dimensions) T)
