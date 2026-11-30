@@ -645,3 +645,26 @@
          (princ "\nFixture ready. Use Junction Layout > FromRoads and select both corridors.")))))
   (princ)
 )
+
+;;; Reference fixture for an S-shaped Draw Lane connector.
+(defun c:SRSMOKELANE (/ scale first second section profile)
+  (cond
+    ((not (sr:ready-p)) nil)
+    ((ssget "_X" '((410 . "Model")))
+     (princ "\nUse a blank Model Space drawing. SRSMOKELANE leaves fixture geometry."))
+    (T
+     (setq scale (sr:unit-scale)
+           first (srsmoke:line 0.0 0.0 25.0 0.0 scale "SR-TEST-MAIN")
+           second (srsmoke:line 45.0 8.0 75.0 8.0 scale "SR-TEST-BRANCH")
+           section (sr:lane-section (* 3.5 scale) '("NoCenter" nil))
+           profile (car section))
+     (if (and first second
+              (sr:build-road-batch (list first) nil profile "NoCenter" (sr:style-dimensions nil)
+                '("SR-LANE" (1000 . "Link")) nil)
+              (sr:build-road-batch (list second) nil profile "NoCenter" (sr:style-dimensions nil)
+                '("SR-LANE" (1000 . "Link")) nil))
+       (progn
+         (vl-cmdf "_.ZOOM" "_Extents")
+         (princ "\nFixture ready. Connect the end of the first link to the start of the second.")))))
+  (princ)
+)

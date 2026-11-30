@@ -764,6 +764,7 @@
 
 (setq sr:toolbar-spec
   '(("Draw Road" "Sketch an alignment with a live road preview" "^C^CSRDRAWROAD " "SmartRoadDraw")
+    ("Draw Lane" "Draw a single lane link or connect two lane links" "^C^CSRDRAWLANE " "SmartRoadQuick")
     ("Build from Alignments" "Build roads from selected lines, arcs and polylines" "SRBUILDROAD " "SmartRoadSelect")
     ("Cross Sections" "Set the active cross section or save and load named templates" "^C^CSRPROFILE " "SmartRoadCorridor")
     ("Edit Corridor" "Change the base section, edit stations or rebuild after an alignment edit" "^C^CSREDIT " "SmartRoadEdit")
@@ -3675,10 +3676,17 @@
 )
 
 ;; Create a sketched source inside the same undo group as its corridor.
-(defun sr:build-roads (axes draft profile scheme dimensions
-                       / *error* sr:new sr:owner sr:previewing
-                         doc undo-open writing axis writes item result undo-failed rollback-failed locked paintable draft-layer)
+(defun sr:build-roads (axes draft profile scheme dimensions)
+  (sr:build-road-batch axes draft profile scheme dimensions nil nil)
+)
+
+(defun sr:build-road-batch (axes draft profile scheme dimensions lane-tag replaced
+                            / *error* sr:new sr:owner sr:previewing doc undo-open writing axis writes item result
+                              undo-failed rollback-failed locked paintable draft-layer erased)
   (defun *error* (msg)
+    (foreach item erased
+      (setq result (vl-catch-all-apply 'entdel (list item)))
+      (if (or (not result) (vl-catch-all-error-p result)) (setq rollback-failed T)))
     (foreach item writes
       (setq result (vl-catch-all-apply 'sr:quick-clear-model (list item)))
       (if (or (not result) (vl-catch-all-error-p result)) (setq rollback-failed T)))
@@ -3706,6 +3714,9 @@ Quick Build stopped. No corridors from this batch were kept.")))
     ((not (or axes draft)) nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL")))
      (princ "\nSet UNDO Control to All to undo Quick Build as one operation.")
+     nil)
+    ((not (vl-every 'sr:writable-p replaced))
+     (princ "\nUnlock the corridor and its output layers before rebuilding.")
      nil)
     ((setq locked (cond
                     ((sr:quick-locked-layer profile))
@@ -3737,6 +3748,12 @@ Unlock layer " locked " before using Quick Build."))
 Could not save the corridor data on alignment "
                           (cdr (assoc 5 (entget axis))) "."))
            (exit))))
+     (if lane-tag
+       (if (not (and (or (tblsearch "APPID" "SR-LANE") (regapp "SR-LANE"))
+                     (entmod (append (entget (car axes)) (list (list -3 lane-tag))))))
+         (progn (princ "\nCould not save the lane data.") (exit))))
+     (foreach item replaced
+       (if (entdel item) (setq erased (cons item erased)) (exit)))
      (if undo-open (vla-EndUndoMark doc))
      T))
 )
@@ -6237,7 +6254,11 @@ Could not save the corridor data on alignment "
   (list (car point) (cadr point) elevation)
 )
 
-(defun sr:road-sketch (section / profile appearance scheme dimensions
+(defun sr:road-sketch (section)
+  (sr:sketch-alignment section nil)
+)
+
+(defun sr:sketch-alignment (section lane-mode / profile appearance scheme dimensions
                         start current end pending event key arc segment shown problem done tolerance moving radius tangent updated)
   (setq profile (car section)
         appearance (cadr section)
@@ -6309,7 +6330,7 @@ Could not save the corridor data on alignment "
                 (princ "\nSwitch to Arc with A before entering a radius.")))
              ((member key '(80 112))
               (redraw)
-              (if (setq updated (sr:configure-section profile appearance))
+              (if (setq updated (if lane-mode (sr:lane-configure section) (sr:configure-section profile appearance)))
                 (progn
                   (setq section updated profile (car section) appearance (cadr section)
                         scheme (sr:selected-style appearance)
@@ -6399,6 +6420,233 @@ Could not save the corridor data on alignment "
 (defun c:SRDRAWROAD () (sr:create-road "Draw"))
 (defun c:SRBUILDROAD () (sr:create-road "Select"))
 (defun c:SRCREATEROAD () (sr:create-road nil))
+
+;; The existing renderer uses offsets from an alignment. Two equal halves form
+;; one lane centered on the alignment; omit the stripe at their shared center.
+(defun sr:lane-section (width appearance / half)
+  (setq half (list (list "Lane" (* 0.5 width))))
+  (list (list half half)
+        (list (if (sr:selected-style appearance) "NoCenter" "Edges") (cadr appearance)))
+)
+
+(defun sr:lane-configure (section / width)
+  (setq width (+ (sr:side-width (car section) 0) (sr:side-width (car section) 1)))
+  (sr:lane-section (sr:number "Lane width" width nil) (cadr section))
+)
+
+(defun sr:lane-template-section (/ active band)
+  (setq active (sr:current-cross-section)
+        band (assoc "Lane" (append (caar active) (cadar active))))
+  (sr:lane-section (if band (cadr band) (sr:default 'lane-width)) (cadr active))
+)
+
+(defun sr:lane-data (axis)
+  (if axis (cdadr (assoc -3 (entget axis '("SR-LANE")))))
+)
+
+(defun sr:lane-link-width (axis / model profile left right)
+  (if (and (equal "Link" (cdr (assoc 1000 (sr:lane-data axis))))
+           (not (srj:tee-record axis))
+           (sr:model-valid-p (setq model (sr:model axis)))
+           (null (cadr model)))
+    (progn
+      (setq profile (car model) left (car profile) right (cadr profile))
+      (if (and (= 1 (length left) (length right))
+               (equal "Lane" (caar left)) (equal (car left) (car right) (sr:tol 1e-8)))
+        (* 2.0 (cadar left)))))
+)
+
+(defun sr:lane-pick (prompt / hit axis station)
+  (if (setq hit (entsel prompt))
+    (if (and (setq axis (sr:corridor-source (car hit)))
+             (sr:lane-link-width axis)
+             (droad:planar-center-p axis)
+             (not (vlax-curve-isClosed axis))
+             (setq station (sr:station-at-pick axis (cadr hit))))
+      (list axis station)
+      (princ "\nPick an open Draw Lane link with a constant centered lane section.")))
+)
+
+;; At a vertex, use the arriving segment on the source and the departing
+;; segment on the destination. Both vectors point in increasing station order.
+(defun sr:lane-frame (attachment source / axis station length parameter endpoint derivative)
+  (setq axis (car attachment) station (cadr attachment) length (sr:length axis))
+  (if (<= 0.0 station length)
+    (progn
+      (setq parameter (vlax-curve-getParamAtDist axis station)
+            endpoint (vlax-curve-getEndParam axis)
+            parameter (cond
+                        ((equal station 0.0 (sr:tol 1e-8)) (min endpoint 1e-8))
+                        ((equal station length (sr:tol 1e-8)) (max 0.0 (- endpoint 1e-8)))
+                        (source (max 0.0 (- parameter 1e-8)))
+                        (T (min endpoint (+ parameter 1e-8))))
+            derivative (vlax-curve-getFirstDeriv axis parameter))
+      (if (and derivative (> (srj:dot derivative derivative) 1e-20))
+        (list (vlax-curve-getPointAtDist axis station) (droad:unit-vec derivative)))))
+)
+
+(defun sr:lane-handle-length (direction chord distance)
+  ;; MULTRA's circular-arc approximation h = 2d/[3(1+cos(alpha))].
+  ;; Cap the reach at its 120-degree value to avoid unbounded handles.
+  (/ (* 2.0 distance) (* 3.0 (max 0.5 (+ 1.0 (srj:dot direction chord)))))
+)
+
+;; Return endpoints of accepted subcurves; the caller supplies the first point.
+;; Testing both control points also catches S curves whose midpoint lies on the chord.
+(defun sr:lane-bezier-tail (a b c d tolerance depth minimum-splits / ab bc cd abc bcd midpoint left right)
+  (cond
+    ((and (<= minimum-splits 0) (<= (distance b (sr:interpolate a d (/ 1.0 3.0))) tolerance)
+          (<= (distance c (sr:interpolate a d (/ 2.0 3.0))) tolerance))
+     (list d))
+    ((> depth 0)
+     (setq ab (sr:interpolate a b 0.5) bc (sr:interpolate b c 0.5) cd (sr:interpolate c d 0.5)
+           abc (sr:interpolate ab bc 0.5) bcd (sr:interpolate bc cd 0.5)
+           midpoint (sr:interpolate abc bcd 0.5))
+     (if (and (setq left (sr:lane-bezier-tail a ab abc midpoint tolerance (1- depth) (1- minimum-splits)))
+              (setq right (sr:lane-bezier-tail midpoint bcd cd d tolerance (1- depth) (1- minimum-splits))))
+       (append left right))))
+)
+
+(defun sr:lane-tangent-ends (start points finish entry leaving / first-stub last-stub)
+  ;; Match the two link directions exactly at the footprint's two seams.
+  ;; There are at least four sampled segments, so the two stubs are distinct.
+  (setq first-stub (srj:dot (mapcar '- (car points) start) entry)
+        last-stub (srj:dot (mapcar '- finish (cadr (reverse points))) leaving))
+  (if (and (> first-stub (sr:tol 1e-6)) (> last-stub (sr:tol 1e-6)))
+    (append (list (mapcar '+ start (srj:scaled entry first-stub)))
+            (srj:prefix (cdr points) (- (length points) 3))
+            (list (mapcar '- finish (srj:scaled leaving last-stub)) finish)))
+)
+
+(defun sr:lane-connector-draft (entry departure / a d chord gap b c points previous point draft valid)
+  (setq a (car entry) d (car departure)
+        chord (mapcar '- d a) gap (distance a d))
+  (if (and (> gap (sr:tol 1e-6)) (equal (caddr a) (caddr d) (sr:tol 1e-8)))
+    (progn
+      (setq chord (srj:scaled chord (/ 1.0 gap))
+            b (mapcar '+ a (srj:scaled (cadr entry) (sr:lane-handle-length (cadr entry) chord gap)))
+            c (mapcar '- d (srj:scaled (cadr departure) (sr:lane-handle-length (cadr departure) chord gap)))
+            points (sr:lane-bezier-tail a b c d (* 0.25 (sr:default 'chord-tolerance)) 10 2)
+            points (if points (sr:lane-tangent-ends a points d (cadr entry) (cadr departure)))
+            previous a valid T)
+      (foreach point points
+        (if (> (distance previous point) (sr:tol 1e-6))
+          (setq draft (cons (sr:draft-segment previous point nil) draft))
+          (setq valid nil))
+        (setq previous point))
+      (if valid (reverse draft))))
+)
+
+(defun sr:lane-connector-tag (from to)
+  (list "SR-LANE" '(1000 . "Connector")
+        (cons 1005 (cdr (assoc 5 (entget (car from)))))
+        (cons 1005 (cdr (assoc 5 (entget (car to)))))
+        (cons 1040 (float (cadr from))) (cons 1040 (float (cadr to))))
+)
+
+(defun sr:lane-duplicate-p (tag replaced / selection index entity data found handles stations)
+  (setq handles (srj:ramp-values 1005 tag) stations (sr:extent tag))
+  (if (setq selection (ssget "_X" '((410 . "Model") (-3 ("SR-LANE")))))
+    (progn
+      (setq index 0.0)
+      (while (and (not found) (< index (sslength selection)))
+        (setq entity (ssname selection index) index (1+ index) data (sr:lane-data entity))
+        (if (and (not (eq replaced entity)) (equal "Connector" (cdr (assoc 1000 data)))
+                 (equal handles (srj:ramp-values 1005 data))
+                 (equal stations (sr:extent data) (sr:tol 1e-6)))
+          (setq found T)))))
+  found
+)
+
+(defun sr:lane-owned-corridor (axis / owner)
+  (setq owner (cdr (assoc 5 (entget axis))))
+  (cons axis (append (sr:old-edges owner) (sr:style-owned owner)))
+)
+
+(defun sr:lane-connector-build (from to replaced / width target-width entry departure appearance current
+                                                   section profile draft scheme dimensions problem tag)
+  (cond
+    ((eq (car from) (car to))
+     (princ "\nChoose two different lane links."))
+    ((not (and (setq width (sr:lane-link-width (car from)))
+               (setq target-width (sr:lane-link-width (car to)))
+               (equal width target-width (sr:tol 1e-6))))
+     (princ "\nChoose two centered lane links of the same width."))
+    ((not (and (setq entry (sr:lane-frame from T)) (setq departure (sr:lane-frame to nil))
+               (setq draft (sr:lane-connector-draft entry departure))))
+     (princ "\nCould not form a tangent connector. Use separated attachments on the same level and check both link directions."))
+    ((sr:lane-duplicate-p (setq tag (sr:lane-connector-tag from to)) replaced)
+     (princ "\nA connector already joins these links at the selected stations."))
+    (T
+     (setq appearance (cadr (sr:current-cross-section)))
+     (if replaced
+       (setq current (car (sr:style-owned (cdr (assoc 5 (entget replaced)))))
+             appearance (if current (list "NoCenter" (sr:style-dimensions current)) '("Edges" nil))))
+     (setq section (sr:lane-section width appearance)
+           profile (car section) appearance (cadr section)
+           scheme (sr:selected-style appearance) dimensions (sr:selected-marking-dimensions appearance)
+           problem (sr:road-sketch-preview draft profile scheme dimensions T))
+     (if problem
+       (princ (strcat "\n" (car problem) " Pick stations farther apart or adjust the links."))
+       (progn
+         (initget "Build Cancel")
+         (if (equal "Build" (getkword "\nConnector preview [Build/Cancel] <Cancel>: "))
+           (progn
+             (redraw)
+             (if (sr:build-road-batch nil draft profile scheme dimensions tag
+                    (if replaced (sr:lane-owned-corridor replaced)))
+               (princ "\nLane connector built."))))))))
+  (redraw)
+)
+
+(defun sr:lane-rebuild (/ axis owner data handles stations from to)
+  (if (and (setq axis (sr:pick-corridor)) (equal "Connector" (cdr (assoc 1000 (setq data (sr:lane-data axis))))))
+    (progn
+      (setq owner (cdr (assoc 5 (entget axis)))
+            handles (srj:ramp-values 1005 data) stations (sr:extent data)
+            from (if (car handles) (handent (car handles)))
+            to (if (cadr handles) (handent (cadr handles))))
+      (cond
+        ((or (srj:tee-record axis) (srj:ramp-links owner) (sr:transit-owned owner))
+         (princ "\nClear the junction, ramp or transit attachments before replacing this connector."))
+        ((and from to (= 2 (length stations)))
+         (sr:lane-connector-build (list from (car stations)) (list to (cadr stations)) axis))
+        (T (princ "\nThe original lane links are unavailable."))))
+    (princ "\nSelect a Draw Lane connector."))
+)
+
+(defun c:SRDRAWLANE (/ *error* mode section sketch draft from to)
+  (defun *error* (message)
+    (grtext)
+    (redraw)
+    (if (and message (not (wcmatch (strcase message) "*CANCEL*,*QUIT*,*BREAK*")))
+      (princ (strcat "\nDraw Lane: " message)))
+    (princ))
+  (if (and (sr:ready-p) (= 0 (logand 2 (getvar "UNDOCTL"))))
+    (progn
+      (initget "Link Connector Rebuild")
+      (setq mode (getkword "\nDraw Lane [Link/Connector/Rebuild] <Link>: "))
+      (cond
+        ((equal mode "Rebuild") (sr:lane-rebuild))
+        ((equal mode "Connector")
+         (if (and (setq from (sr:lane-pick "\nPick the source lane at the departure point: "))
+                  (setq to (sr:lane-pick "\nPick the destination lane at the arrival point: ")))
+           (sr:lane-connector-build from to nil)))
+        (T
+         (setq section (sr:lane-configure (sr:lane-template-section)))
+         (if (setq sketch (sr:sketch-alignment section T))
+           (progn
+             (setq draft (car sketch) section (cadr sketch))
+             (initget "Build Cancel")
+             (if (equal "Build" (getkword "\nLane preview [Build/Cancel] <Cancel>: "))
+               (progn
+                 (redraw)
+                 (if (sr:build-road-batch nil draft (car section) (sr:selected-style (cadr section))
+                        (sr:selected-marking-dimensions (cadr section)) '("SR-LANE" (1000 . "Link")) nil)
+                   (princ "\nLane link built."))))
+             (redraw)))))))
+  (princ)
+)
 
 (vl-catch-all-apply 'droad:toolbar (list nil))
 (vl-catch-all-apply 'droad:hide-toolbar nil)
