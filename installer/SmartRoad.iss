@@ -23,6 +23,8 @@ WizardStyle=modern
 
 [Files]
 Source: "..\SmartRoad.bundle\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\tools\CUIX-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

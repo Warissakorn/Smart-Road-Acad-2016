@@ -80,7 +80,7 @@ runs:
       run: |
         & $env:SR_ISCC "/DSmartRoadVersion=$env:SR_VERSION" 'installer/SmartRoad.iss'
         if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed: $LASTEXITCODE" }
-        Compress-Archive -Path 'SmartRoad.bundle', 'README.md', 'Smart Road.lsp' -DestinationPath "dist/SmartRoad-AutoCAD-2016-v$env:SR_VERSION.zip"
+        Compress-Archive -Path 'SmartRoad.bundle', 'README.md', 'Smart Road.lsp', 'LICENSE', 'tools/CUIX-LICENSE.txt' -DestinationPath "dist/SmartRoad-AutoCAD-2016-v$env:SR_VERSION.zip"
 
     - name: Test upgrade and uninstall on Windows
       shell: pwsh
