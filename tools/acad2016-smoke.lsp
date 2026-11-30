@@ -130,10 +130,12 @@
   (srsmoke:check "switching back restores the original display" (sr:length-summary scale) "1 m")
 )
 
-(defun c:SRSMOKECHECK (/ *error* doc insunits ltscale saved section user user-checked undo sr:settings-cache)
+(defun c:SRSMOKECHECK (/ *error* doc insunits ltscale saved section user user-checked active-profile active-profile-checked undo sr:settings-cache)
   (defun *error* (message)
     (if undo (vla-EndUndoMark doc))
     (if user-checked (setenv "SmartRoad_Settings" (if user user "")))
+    (if active-profile-checked
+      (setenv "SmartRoad_QuickProfile" (if active-profile active-profile "")))
     (if insunits (setvar "INSUNITS" insunits))
     (if ltscale (setvar "LTSCALE" ltscale))
     (if message (princ (strcat "\nSRSMOKECHECK stopped: " message)))
@@ -167,6 +169,21 @@
      (srsmoke:check "appearance and marking dimensions survive a change of drawing/display units"
        (sr:unpack-cross-section section nil)
        '(((("Lane" 3500.0)) (("Lane" 3500.0))) ("WhiteDash" (0.175 4.0 7.0 0.23))))
+     (setq active-profile (getenv "SmartRoad_QuickProfile") active-profile-checked T)
+     (setenv "SmartRoad_QuickProfile" section)
+     (srsmoke:check "road commands reopen the saved active section"
+       (sr:current-cross-section)
+       '(((("Lane" 3500.0)) (("Lane" 3500.0))) ("WhiteDash" (0.175 4.0 7.0 0.23))))
+     (srsmoke:check "custom marking dimensions are retained"
+       (sr:selected-marking-dimensions '("WhiteDash" (0.175 4.0 7.0 0.23)))
+       '(0.175 4.0 7.0 0.23))
+     (setenv "SmartRoad_QuickProfile" saved)
+     (srsmoke:check "legacy active section defaults to edges"
+       (sr:active-cross-section)
+       '(((("Lane" 3500.0)) (("Lane" 3500.0))) ("Edges" nil)))
+     (setenv "SmartRoad_QuickProfile" "")
+     (srsmoke:check "first-run road commands use a valid default section"
+       (sr:current-cross-section) (list (sr:default-profile) '("Edges" nil)))
      (srsmoke:check "geometry-only templates have no appearance" (cadr (sr:unpack-cross-section saved nil)) nil)
      (srsmoke:check "invalid marking dimensions do not invalidate template widths"
        (sr:unpack-cross-section

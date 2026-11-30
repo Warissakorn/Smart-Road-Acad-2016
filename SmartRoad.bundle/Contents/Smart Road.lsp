@@ -2658,7 +2658,7 @@
 )
 
 (defun srj:tee-save-record (axis tag)
-  (entmod (append (entget axis) (list (list -3 (or tag '("SR-TEE-JUNCTION"))))))
+  (entmod (append (entget axis) (list (list -3 (if tag tag '("SR-TEE-JUNCTION"))))))
 )
 
 (defun srj:tee-owned (owner / selection index entity result)
@@ -2737,7 +2737,7 @@
         at-start (srj:tee-station main c) at-end (srj:tee-station main d))
   (if (and (or at-start at-end) (not (and at-start at-end)))
     (progn
-      (setq station (or at-start at-end)
+      (setq station (if at-start at-start at-end)
             origin (vlax-curve-getPointAtDist main station)
             main-span (sr:span-at-station (sr:spans main (sr:model main)) station)
             branch-span (sr:span-at-station (sr:spans branch (sr:model branch))
@@ -2927,7 +2927,7 @@
     (if (and message (not (wcmatch (strcase message) "*CANCEL*,*QUIT*,*BREAK*")))
       (princ (strcat "\nSmart Road: " message)))
     (princ))
-  (while (setq settings (srj:tee-dialog settings))
+  (while (and settings (setq settings (srj:tee-dialog settings)))
     (setq plan (srj:tee-plan (car site) (cadr site) settings))
     (if plan
       (progn
@@ -2984,10 +2984,11 @@
   (if (setq hit (entsel "\nSelect the junction or one of its corridors: "))
     (progn
       (setq entity (car hit)
-            data (if (sr:junction-layout-p (entget entity))
-                   (srj:tee-tag-data entity)
-                   (or (srj:tee-record (sr:corridor-source entity))
-                       (if (equal "HATCH" (cdr (assoc 0 (entget entity)))) (srj:tee-tag-data entity)))))
+            data (cond
+                   ((srj:tee-record (sr:corridor-source entity)))
+                   ((or (sr:junction-layout-p (entget entity))
+                        (equal "HATCH" (cdr (assoc 0 (entget entity)))))
+                    (srj:tee-tag-data entity))))
       (cond
         ((null data) (princ "\nNo linked junction was found."))
         (T
@@ -3063,7 +3064,7 @@
 )
 
 (defun sr:selected-marking-dimensions (appearance)
-  (or (cadr appearance) (sr:style-dimensions nil))
+  (cond ((cadr appearance)) (T (sr:style-dimensions nil)))
 )
 
 (defun sr:write-appearance-tiles (file / line)
@@ -3284,7 +3285,7 @@
 (defun sr:save-profile-template (key profile appearance)
   (setenv key
     (sr:pack-cross-section profile
-      (or appearance (cadr (sr:unpack-cross-section (getenv key) nil)))))
+      (if appearance appearance (cadr (sr:unpack-cross-section (getenv key) nil)))))
 )
 
 (defun sr:unit-index (unit)
@@ -3626,11 +3627,11 @@
   (setq section (vl-catch-all-apply 'sr:unpack-cross-section
                   (list (getenv "SmartRoad_QuickProfile") nil)))
   (if (and section (not (vl-catch-all-error-p section)))
-    (list (car section) (or (cadr section) '("Edges" nil))))
+    (if (cadr section) section (list (car section) '("Edges" nil))))
 )
 
 (defun sr:current-cross-section ()
-  (or (sr:active-cross-section) (list (sr:default-profile) '("Edges" nil)))
+  (cond ((sr:active-cross-section)) (T (list (sr:default-profile) '("Edges" nil))))
 )
 
 (defun sr:quick-eligible-p (axis / data)
@@ -5875,9 +5876,9 @@ Could not save the corridor data on alignment "
 
 (defun sr:prompt-appearance (appearance / scheme dimensions)
   (initget "Edges YellowDash DoubleYellow WhiteDash NoCenter")
-  (setq scheme (or (getkword (strcat "\nAppearance [Edges/YellowDash/DoubleYellow/WhiteDash/NoCenter] <"
-                                    (car appearance) ">: "))
-                   (car appearance)))
+  (setq scheme (getkword (strcat "\nAppearance [Edges/YellowDash/DoubleYellow/WhiteDash/NoCenter] <"
+                                (car appearance) ">: ")))
+  (if (null scheme) (setq scheme (car appearance)))
   (if (not (equal scheme "Edges"))
     (progn
       (initget "Keep Defaults Set")
