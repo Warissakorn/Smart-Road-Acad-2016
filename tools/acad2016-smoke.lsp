@@ -607,3 +607,24 @@
      (princ (strcat "\nSRSMOKERAMP: " (itoa srsmoke:passed) " passed, " (itoa srsmoke:failed) " failed."))))
   (princ)
 )
+
+;;; Creates two painted, asymmetric roads for the live FromRoads check.
+(defun c:SRSMOKETEE (/ scale main branch first second)
+  (cond
+    ((not (sr:ready-p)) nil)
+    ((ssget "_X" '((410 . "Model")))
+     (princ "\nUse a blank Model Space drawing. SRSMOKETEE leaves fixture geometry."))
+    (T
+     (setq scale (sr:unit-scale)
+           main (srsmoke:line -60.0 0.0 40.0 0.0 scale "SR-TEST-MAIN")
+           branch (srsmoke:line 0.0 0.0 12.0 42.0 scale "SR-TEST-BRANCH")
+           first (sr:scale-default-profile '((("Lane" 3.0)) (("Lane" 4.0))))
+           second (sr:scale-default-profile '((("Lane" 2.0)) (("Lane" 2.0)))))
+     (if (and main branch
+              (sr:quick-build (list main) first "YellowDash" (sr:style-dimensions nil))
+              (sr:quick-build (list branch) second "WhiteDash" (sr:style-dimensions nil)))
+       (progn
+         (vl-cmdf "_.ZOOM" "_Extents")
+         (princ "\nFixture ready. Use Junction Layout > FromRoads and select both corridors.")))))
+  (princ)
+)

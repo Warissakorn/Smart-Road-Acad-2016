@@ -1839,6 +1839,8 @@
      (princ "\nUnlock the alignment and affected corridor layers before building.") nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL")))
      (princ "\nSet UNDO Control to All to group this corridor update.") nil)
+    ((srj:tee-record axis)
+     (princ "\nUse Junction Layout > Clear before changing the corridor section.") nil)
     ((not (srj:ramp-editable-p axis model)) nil)
     ((not (sr:accept-junction-rebuild old)) nil)
     (T
@@ -2398,7 +2400,7 @@
               values (list station sign gap length width)
               data (append (list (cons 1005 (cdr (assoc 5 (entget axis)))) (cons 1000 kind))
                            (mapcar '(lambda (value) (cons 1040 (float value))) values))
-              spans (sr:spans axis model)
+              spans (srj:tee-spans axis model)
               frame (sr:transit-frame axis spans values))
         (if frame
           (progn
@@ -2563,16 +2565,472 @@
             (sr:plan-geometry 'sr:arc (list (caddr fillet) radius (cadddr fillet) (nth 4 fillet) "SR-JUNCTION"))))
         (princ "\nThe arms overlap, coincide or are too short for this radius. Check the picks and widths."))))
 )
+;; Each arm is (role outward-unit-vector left-width right-width available-length).
+;; A corner connects the left edge of one arm to the right edge of the next.
+(defun srj:tee-corner (origin a b radii / u v p q radius corner fillet first second da db bulge sweep)
+  (setq u (cadr a) v (cadr b)
+        p (sr:local origin u 0.0 (caddr a))
+        q (sr:local origin v 0.0 (- (cadddr b))))
+  (cond
+    ((and (not (member 'branch (list (car a) (car b))))
+          (equal p q (sr:tol 1e-8)))
+     (list a b 0.0 0.0 nil))
+    ((and (> (srj:cross u v) 1e-8)
+          (setq corner (srj:intersection p (mapcar '+ p u) q (mapcar '+ q v))))
+     (setq radius (if (member 'start (list (car a) (car b))) (car radii) (cadr radii))
+           fillet (if (> radius 0.0) (srj:fillet corner u v radius))
+           first (if fillet (car fillet) corner)
+           second (if fillet (cadr fillet) corner)
+           da (srj:dot (mapcar '- first p) u)
+           db (srj:dot (mapcar '- second q) v))
+     (if (or (= radius 0.0) fillet)
+       (progn
+         (if fillet
+           (progn
+             (setq sweep (/ (droad:ccw-diff (cadddr fillet) (nth 4 fillet)) 4.0)
+                   bulge (/ (sin sweep) (cos sweep)))
+             (if (< (srj:cross (mapcar '- first (caddr fillet)) (mapcar '- second (caddr fillet))) 0.0)
+               (setq bulge (- bulge)))))
+         (list a b da db
+           (if fillet (list (cons first bulge) (cons second 0.0)) (list (cons corner 0.0)))
+           fillet)))))
+)
+
+(defun srj:tee-tangent-fits-p (arm distance first second / back)
+  ;; A skew corner can touch the same main edge past the projected node.
+  (setq back (cond ((eq (car arm) 'end) (nth 4 second))
+                   ((eq (car arm) 'start) (nth 4 first))
+                   (T 0.0)))
+  (>= distance (- (+ back (sr:tol 1e-8))))
+)
+
+(defun srj:tee-mouth (arm corners / corner distance)
+  (setq distance 0.0)
+  (foreach corner corners
+    (cond ((eq (car arm) (caar corner)) (setq distance (max distance (caddr corner))))
+          ((eq (car arm) (caadr corner)) (setq distance (max distance (cadddr corner))))))
+  ;; Leave enough room for a distinct straight connection before the mouth.
+  (+ distance (sr:tol 0.01))
+)
+
+(defun srj:tee-path (origin corner mouths / a b)
+  (setq a (car corner) b (cadr corner))
+  (append
+    (list (cons (sr:local origin (cadr a) (cdr (assoc (car a) mouths)) (caddr a)) 0.0))
+    (nth 4 corner)
+    (list (cons (sr:local origin (cadr b) (cdr (assoc (car b) mouths)) (- (cadddr b))) 0.0)))
+)
+
+;; The plan contains open boundary paths, a closed fill loop, mouth distances
+;; in arm order, and ARC data aligned with the paths.
+(defun srj:tee-plan (origin arms radii / first second branch visit corners corner mouths distance arm paths loop)
+  ;; 'start and 'end refer to the main alignment's station direction.
+  (setq first (car arms) second (cadr arms) branch (caddr arms)
+        visit (if (> (srj:cross (cadr first) (cadr branch)) 0.0)
+                (list first branch second first) (list first second branch first)))
+  (while (and (cdr visit) (setq corner (srj:tee-corner origin (car visit) (cadr visit) radii))
+              (srj:tee-tangent-fits-p (car corner) (caddr corner) first second)
+              (srj:tee-tangent-fits-p (cadr corner) (cadddr corner) first second))
+    (setq corners (cons corner corners) visit (cdr visit)))
+  (if (null (cdr visit))
+    (progn
+      (foreach arm arms
+        (setq distance (srj:tee-mouth arm corners))
+        (if (< distance (- (nth 4 arm) (sr:tol 1e-6)))
+          (setq mouths (cons (cons (car arm) distance) mouths))))
+      (if (= 3 (length mouths))
+        (progn
+          (setq corners (reverse corners))
+          (foreach corner corners (setq paths (cons (srj:tee-path origin corner mouths) paths)))
+          (setq paths (reverse paths) loop (apply 'append paths))
+          (if (sr:outline-simple-p (srj:finish-preview-points loop T))
+            (list paths loop (mapcar 'cdr (reverse mouths)) (mapcar '(lambda (item) (nth 5 item)) corners)))))))
+)
+
+(defun srj:tee-tag-data (entity)
+  (cdadr (assoc -3 (entget entity '("SR-TEE-JUNCTION"))))
+)
+
+(defun srj:tee-record (axis / data)
+  (if (and axis (setq data (srj:tee-tag-data axis))
+           (member (cdr (assoc 5 (entget axis))) (srj:ramp-values 1005 data)))
+    data)
+)
+
+(defun srj:tee-save-record (axis tag)
+  (entmod (append (entget axis) (list (list -3 (or tag '("SR-TEE-JUNCTION"))))))
+)
+
+(defun srj:tee-owned (owner / selection index entity result)
+  (if (and (tblsearch "APPID" "SR-TEE-JUNCTION")
+           (setq selection (ssget "_X" '((410 . "Model") (-3 ("SR-TEE-JUNCTION"))))))
+    (progn
+      (setq index 0.0)
+      (repeat (sslength selection)
+        (setq entity (ssname selection index) index (1+ index))
+        (if (and (not (srj:tee-record entity))
+                 (member owner (srj:ramp-values 1005 (srj:tee-tag-data entity))))
+          (setq result (cons entity result))))))
+  result
+)
+
+(defun srj:tee-spans (axis model / owner data values range spans)
+  (setq owner (cdr (assoc 5 (entget axis)))
+        data (srj:tee-record axis)
+        spans (sr:spans axis model))
+  (if data
+    (progn
+      (setq values (srj:ramp-values 1040 data)
+            range (if (equal owner (cdr (assoc 1005 data)))
+                    (list (car values) (cadr values))
+                    (list (caddr values) (cadddr values))))
+      (srj:tee-clip spans range))
+    spans)
+)
+
+(defun srj:tee-axis-p (axis / data model)
+  (setq data (entget axis) model (sr:model axis))
+  (and (equal (cdr (assoc 410 data)) "Model")
+       (or (equal (cdr (assoc 0 data)) "LINE")
+           (and (equal (cdr (assoc 0 data)) "LWPOLYLINE") (srj:straight-poly-p data)))
+       (droad:planar-center-p axis)
+       (sr:model-valid-p model))
+)
+
+(defun srj:tee-arm (role origin end left right / reach)
+  (setq reach (distance origin end))
+  (if (> reach (sr:tol 1e-6))
+    (list role (droad:unit-vec (mapcar '- end origin)) left right reach))
+)
+
+(defun srj:tee-asphalt-span-p (span)
+  (and span (null (cadddr span))
+       (vl-every '(lambda (side)
+                    (and side (vl-every '(lambda (band) (member (car band) '("Lane" "Shoulder" "Parking"))) side)))
+                 (caddr span)))
+)
+
+(defun srj:tee-next-station (axis station forward / parameter vertex)
+  (if (equal "LINE" (cdr (assoc 0 (entget axis))))
+    (if forward (sr:length axis) 0.0)
+    (progn
+      (setq parameter (vlax-curve-getParamAtDist axis station)
+            vertex (fix (+ parameter 1e-9)))
+      (vlax-curve-getDistAtParam axis
+        (if forward
+          (min (1+ vertex) (vlax-curve-getEndParam axis))
+          (max 0 (if (equal parameter vertex 1e-9) (1- vertex) vertex))))))
+)
+
+(defun srj:tee-station (main point / station tolerance)
+  (setq station (sr:station-at-wcs main point) tolerance (sr:tol 1e-6))
+  (if (and station (> station tolerance) (< station (- (sr:length main) tolerance))
+           (equal point (vlax-curve-getPointAtDist main station) tolerance))
+    station)
+)
+
+;; A site contains the junction point, its three arms, the main station,
+;; and a flag indicating that the branch attaches at its starting station.
+(defun srj:tee-site (main branch / c d at-start at-end origin station main-span branch-span
+                                  main-profile branch-profile arms a b target)
+  (setq c (vlax-curve-getStartPoint branch) d (vlax-curve-getEndPoint branch)
+        at-start (srj:tee-station main c) at-end (srj:tee-station main d))
+  (if (and (or at-start at-end) (not (and at-start at-end)))
+    (progn
+      (setq station (or at-start at-end)
+            origin (vlax-curve-getPointAtDist main station)
+            main-span (sr:span-at-station (sr:spans main (sr:model main)) station)
+            branch-span (sr:span-at-station (sr:spans branch (sr:model branch))
+                          (if at-start 0.0 (sr:length branch))))
+      (if (and (srj:tee-asphalt-span-p main-span) (srj:tee-asphalt-span-p branch-span))
+        (progn
+          (setq main-profile (caddr main-span) branch-profile (caddr branch-span)
+                a (vlax-curve-getPointAtDist main (max (car main-span) (srj:tee-next-station main station nil)))
+                b (vlax-curve-getPointAtDist main (min (cadr main-span) (srj:tee-next-station main station T)))
+                target (if at-start
+                         (min (cadr branch-span) (srj:tee-next-station branch 0.0 T))
+                         (max (car branch-span) (srj:tee-next-station branch (sr:length branch) nil)))
+                arms (list (srj:tee-arm 'end origin b (sr:side-width main-profile 0) (sr:side-width main-profile 1))
+                           (srj:tee-arm 'start origin a (sr:side-width main-profile 1) (sr:side-width main-profile 0))
+                           (srj:tee-arm 'branch origin (vlax-curve-getPointAtDist branch target)
+                             (sr:side-width branch-profile (if at-start 0 1))
+                             (sr:side-width branch-profile (if at-start 1 0)))))
+          (if (vl-every '(lambda (arm) arm) arms) (list origin arms station at-start))))))
+)
+
+;; Use one clipping routine for commits and later paint operations.
+(defun srj:tee-clip (spans range / span pieces)
+  (foreach span spans
+    (setq pieces (append pieces (sr:span-without-ranges span (list range)))))
+  pieces
+)
+
+(defun srj:tee-ranges (site branch plan / station mouths length)
+  (setq station (caddr site) mouths (caddr plan) length (sr:length branch))
+  (list (list (- station (cadr mouths)) (+ station (car mouths)))
+        (if (cadddr site) (list 0.0 (caddr mouths))
+          (list (- length (caddr mouths)) length)))
+)
+
+(defun srj:tee-tag (main branch ranges settings)
+  (append (list "SR-TEE-JUNCTION" '(1070 . 1)
+                (cons 1005 (cdr (assoc 5 (entget main))))
+                (cons 1005 (cdr (assoc 5 (entget branch))))
+                (cons 1070 (if (caddr settings) 1 0)))
+          (mapcar '(lambda (value) (cons 1040 (float value)))
+                  (append (car ranges) (cadr ranges) (list (car settings) (cadr settings)))))
+)
+
+(defun srj:tee-write (plan paint tag / paths fillets path fillet loop layer entity)
+  (setq paths (car plan) fillets (cadddr plan) loop (cadr plan)
+        layer (sr:layer "SR-JUNCTION" 2))
+  ;; Tag only the junction geometry created here. Corridor output has its own ownership.
+  (foreach path paths
+    (setq fillet (car fillets) fillets (cdr fillets))
+    (if fillet
+      (progn
+        (sr:poly (list (caar path) (car fillet)) nil layer)
+        (sr:arc (caddr fillet) (distance (caddr fillet) (car fillet)) (cadddr fillet) (nth 4 fillet) layer)
+        (sr:poly (list (cadr fillet) (car (last path))) nil layer))
+      (sr:make-poly path nil layer)))
+  (if paint
+    (sr:style-solid-loops (list loop) (sr:style-layer "SR-FILL-ASPHALT" '(57 61 65))))
+  (foreach entity sr:new
+    (if (not (entmod (append (entget entity) (list (list -3 tag))))) (exit)))
+)
+
+(defun srj:tee-commit (main branch ranges plan settings existing
+                      / *error* sr:new sr:owner sr:previewing doc undo erased entity old
+                        work axis owner appearance pieces range transit style tag prior record rollback-failed)
+  (defun *error* (message)
+    (foreach entity sr:new
+      (if (and (entget entity) (not (entdel entity))) (setq rollback-failed T)))
+    (foreach entity erased
+      (if (and (not (entget entity)) (not (entdel entity))) (setq rollback-failed T)))
+    (foreach record prior
+      (if (not (srj:tee-save-record (car record) (cdr record))) (setq rollback-failed T)))
+    (if undo (vla-EndUndoMark doc))
+    (if (and message (not (wcmatch (strcase message) "*CANCEL*,*QUIT*,*BREAK*")))
+      (princ (strcat "\nSmart Road: " message)))
+    (if rollback-failed (princ "\nJunction rollback is incomplete. Use U to undo the operation."))
+    (princ)
+  )
+  (setq old existing tag (if plan (srj:tee-tag main branch ranges settings)))
+  (foreach axis (vl-remove nil (list main branch))
+    (setq owner (cdr (assoc 5 (entget axis)))
+          appearance (sr:style-owned owner)
+          old (append old (sr:old-edges owner) appearance)
+          range (car ranges) ranges (cdr ranges) transit (sr:transit-owned owner)
+          pieces (sr:spans axis (sr:model axis)))
+    (if range (setq pieces (srj:tee-clip pieces range)))
+    (if (vl-some '(lambda (item) (not (sr:transit-frame axis pieces (sr:extent (sr:transit-data item)))))
+                 transit)
+      (progn (princ "\nA linked transit feature falls outside the retained corridor. Move it before building.") (exit)))
+    (setq old (append old transit)
+          work (cons (list axis owner pieces (car appearance) transit) work)))
+  (if (not (vl-every 'sr:writable-p (append (vl-remove nil (list main branch)) old)))
+    (progn (princ "\nUnlock the alignments and the affected layers before building.") (exit)))
+  (if (or (caddr settings) (vl-some '(lambda (item) (cadddr item)) work))
+    (if (= 0 (getvar "FILLMODE"))
+      (progn (princ "\nSet FILLMODE to 1 and REGEN before painting.") (exit))))
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) undo (sr:begin-undo doc))
+  (if plan
+    (progn
+      (if (not (or (tblsearch "APPID" "SR-TEE-JUNCTION") (regapp "SR-TEE-JUNCTION"))) (exit))
+      (srj:tee-write plan (caddr settings) tag)))
+  (foreach style work
+    (setq sr:owner (cadr style) appearance (cadddr style))
+    (sr:render-spans (car style) (caddr style))
+    (foreach entity (nth 4 style)
+      (sr:write-transit (car style) (caddr style) (sr:transit-data entity)
+        (cdr (assoc 8 (entget entity)))))
+    (if appearance
+      (sr:style-render (car style) (caddr style) sr:owner
+        (sr:style-scheme appearance) (sr:style-dimensions appearance))))
+  (foreach axis (vl-remove nil (list main branch))
+    (setq record (srj:tee-record axis))
+    (if (srj:tee-save-record axis tag)
+      (setq prior (cons (cons axis (if record (cons "SR-TEE-JUNCTION" record))) prior))
+      (exit)))
+  (foreach entity old
+    (if (entdel entity) (setq erased (cons entity erased)) (exit)))
+  (if undo (vla-EndUndoMark doc))
+  (setq undo nil prior nil sr:new nil erased nil)
+  (princ (if plan "\nJunction built." "\nJunction removed and corridor boundaries restored."))
+  T
+)
+
+(defun srj:tee-ui-accept (/ first second)
+  (setq first (sr:tile-length (get_tile "start") (car sr:tee-settings))
+        second (sr:tile-length (get_tile "finish") (cadr sr:tee-settings)))
+  (if (and first second (>= first 0.0) (>= second 0.0))
+    (progn
+      (setq sr:tee-settings (list first second (equal (get_tile "paint") "1")))
+      (done_dialog 1))
+    (set_tile "status" "Enter nonnegative corner radii. Zero makes a square corner."))
+)
+
+(defun srj:tee-dialog-run (path sr:tee-settings / line)
+  (if (setq sr:ui-file (open path "w"))
+    (progn
+      (foreach line
+        '("sr_tee : dialog { label = \"Smart Road - Junction Connector\";"
+          " : text { key = \"units\"; width = 64; }"
+          " : edit_box { key = \"start\"; label = \"Corner on main start side\"; edit_width = 16; }"
+          " : edit_box { key = \"finish\"; label = \"Corner on main end side\"; edit_width = 16; }"
+          " : toggle { key = \"paint\"; label = \"Fill junction pavement\"; }"
+          " : text { key = \"status\"; width = 64; }"
+          " ok_cancel; }")
+        (write-line line sr:ui-file))
+      (close sr:ui-file)
+      (setq sr:ui-file nil sr:ui-dcl-id (load_dialog path))))
+  (if (and sr:ui-dcl-id (> sr:ui-dcl-id 0) (new_dialog "sr_tee" sr:ui-dcl-id))
+    (progn
+      (set_tile "units" (strcat "Corner radii in " (sr:display-unit) ". Zero makes a square corner."))
+      (set_tile "start" (sr:display-text (car sr:tee-settings)))
+      (set_tile "finish" (sr:display-text (cadr sr:tee-settings)))
+      (set_tile "paint" (if (caddr sr:tee-settings) "1" "0"))
+      (action_tile "accept" "(srj:tee-ui-accept)")
+      (action_tile "cancel" "(done_dialog 0)")
+      (if (= 1 (start_dialog)) sr:tee-settings))
+    'unavailable)
+)
+
+(defun srj:tee-dialog (settings / path result sr:ui-file sr:ui-dcl-id paint)
+  (setq path (vl-filename-mktemp "smart-road-tee-" nil ".dcl")
+        result (if path (vl-catch-all-apply 'srj:tee-dialog-run (list path settings)) 'unavailable))
+  (if sr:ui-file (close sr:ui-file))
+  (if (and sr:ui-dcl-id (> sr:ui-dcl-id 0)) (unload_dialog sr:ui-dcl-id))
+  (if (and path (findfile path)) (vl-file-delete path))
+  (if (or (eq result 'unavailable) (vl-catch-all-error-p result))
+    (progn
+      (setq settings (list (sr:number "Corner radius on main start side" (car settings) T)
+                           (sr:number "Corner radius on main end side" (cadr settings) T)
+                           (caddr settings)))
+      (initget "Yes No")
+      (setq paint (getkword (strcat "\nFill junction pavement [Yes/No] <" (if (caddr settings) "Yes" "No") ">: ")))
+      (list (car settings) (cadr settings) (if paint (equal paint "Yes") (caddr settings))))
+    result)
+)
+
+(defun srj:tee-preview (plan / path previous)
+  (setq previous (last (car plan)))
+  (foreach path (car plan)
+    (sr:preview-path (srj:finish-preview-points path nil) 3)
+    (sr:preview-path (list (car (last previous)) (caar path)) 6)
+    (setq previous path))
+)
+
+(defun srj:tee-edit (main branch site settings existing / *error* choice plan)
+  (defun *error* (message)
+    (redraw)
+    (if (and message (not (wcmatch (strcase message) "*CANCEL*,*QUIT*,*BREAK*")))
+      (princ (strcat "\nSmart Road: " message)))
+    (princ))
+  (while (setq settings (srj:tee-dialog settings))
+    (setq plan (srj:tee-plan (car site) (cadr site) settings))
+    (if plan
+      (progn
+        (srj:tee-preview plan)
+        (initget "Build Edit Cancel")
+        (setq choice (getkword "\nJunction preview [Build/Edit/Cancel] <Cancel>: ")))
+      (progn
+        (princ "\nThe corner radii do not fit or the junction boundary overlaps. Reduce the radii or revise the alignments.")
+        (initget "Edit Cancel")
+        (setq choice (getkword "\nJunction [Edit/Cancel] <Edit>: "))
+        (if (null choice) (setq choice "Edit"))))
+    (redraw)
+    (if (equal choice "Build")
+      (srj:tee-commit main branch (srj:tee-ranges site branch plan) plan settings existing))
+    (if (not (equal choice "Edit")) (setq settings nil)))
+)
+
+(defun srj:tee-new (/ selection index axes axis main branch site owner-a owner-b radius)
+  (if (setq selection (ssget "_I"))
+    (progn
+      (setq index 0.0)
+      (repeat (sslength selection)
+        (setq axis (sr:corridor-source (ssname selection index)) index (1+ index))
+        (if (and axis (sr:model axis) (not (member axis axes))) (setq axes (cons axis axes))))))
+  (if (= 2 (length axes))
+    (setq main (car axes) branch (cadr axes))
+    (setq main (sr:pick-corridor) branch (if main (sr:pick-corridor))))
+  (cond
+    ((not (and main branch)) nil)
+    ((or (eq main branch) (not (and (srj:tee-axis-p main) (srj:tee-axis-p branch))))
+     (princ "\nChoose two corridors built from open straight-segment alignments."))
+    ((not (or (setq site (srj:tee-site main branch))
+              (and (setq site (srj:tee-site branch main)) (setq axis main main branch branch axis))))
+     (princ "\nThe branch must end on the main alignment at the same level, with constant asphalt sections on both sides near the junction."))
+    (T
+     (setq owner-a (cdr (assoc 5 (entget main))) owner-b (cdr (assoc 5 (entget branch))))
+     (cond
+       ((or (srj:tee-record main) (srj:tee-record branch))
+        (princ "\nA corridor already belongs to a junction. Use Rebuild or Clear."))
+       ((or (srj:ramp-links owner-a) (srj:ramp-links owner-b))
+        (princ "\nClear the linked ramp before building a junction on this corridor."))
+       ((not (and (sr:paintable-plan main (sr:model main) owner-a)
+                  (sr:paintable-plan branch (sr:model branch) owner-b)
+                  (not (vl-some '(lambda (edge) (assoc -3 (entget edge '("SR-JUNCTION-EDIT"))))
+                         (append (sr:old-edges owner-a) (sr:old-edges owner-b))))))
+        (princ "\nRebuild both corridors and resolve manual edge trims before connecting."))
+       (T
+        (setq radius (sr:default 'junction-radius))
+        (srj:tee-edit main branch site
+          (list radius radius (or (sr:style-owned owner-a) (sr:style-owned owner-b))) nil)))))
+)
+
+(defun srj:tee-existing (mode / hit entity data owner existing handles main branch site values orphan)
+  (if (setq hit (entsel "\nSelect the junction or one of its corridors: "))
+    (progn
+      (setq entity (car hit)
+            data (if (sr:junction-layout-p (entget entity))
+                   (srj:tee-tag-data entity)
+                   (or (srj:tee-record (sr:corridor-source entity))
+                       (if (equal "HATCH" (cdr (assoc 0 (entget entity)))) (srj:tee-tag-data entity)))))
+      (cond
+        ((null data) (princ "\nNo linked junction was found."))
+        (T
+         (setq handles (srj:ramp-values 1005 data) owner (car handles)
+               existing (srj:tee-owned owner)
+               main (handent owner) branch (handent (cadr handles))
+               main (if (and main (entget main)) main)
+               branch (if (and branch (entget branch)) branch)
+               values (srj:ramp-values 1040 data))
+         (cond
+           ((vl-some '(lambda (axis) (and axis (not (sr:model-valid-p (sr:model axis)))))
+                     (list main branch))
+            (princ "\nRepair the surviving corridor data before updating this junction."))
+           ((equal mode "Clear")
+            (initget "Clear Cancel")
+            (if (equal "Clear" (getkword "\nRestore available corridors [Clear/Cancel] <Cancel>: "))
+              (progn
+                (foreach orphan (list (if (null main) owner) (if (null branch) (cadr handles)))
+                  (if orphan
+                    (setq existing (append existing (sr:old-edges orphan)
+                                       (sr:style-owned orphan) (sr:transit-owned orphan)))))
+                (srj:tee-commit main branch nil nil nil existing))))
+           ((and main branch (srj:tee-axis-p main) (srj:tee-axis-p branch)
+                 (setq site (srj:tee-site main branch)) (= 6 (length values)))
+            (srj:tee-edit main branch site
+              (list (nth 4 values) (nth 5 values) (= 1 (cadr (srj:ramp-values 1070 data))))
+              existing))
+           (T (princ "\nRestore a same-level T alignment or use Clear to detach the junction.")))))))
+)
+
 (defun c:SRJUNCTION (/ option)
   (cond
     ((not (sr:ready-p)) nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL"))) (princ "\nEnable UNDO (All) first."))
     (T
-      (initget "FromRoads Tee Cross Roundabout TurnLane Diverge Merge RampClear")
-      (setq option (getkword "\nJunction [FromRoads/Tee/Cross/Roundabout/TurnLane/Diverge/Merge/RampClear] <Cross>: "))
-      (if (member option '("Diverge" "Merge" "RampClear"))
-        (srj:ramp-command option)
-        (sr:feature (if option option "Cross")))))
+      (initget "FromRoads Outline Rebuild Clear Tee Cross Roundabout TurnLane Diverge Merge RampClear")
+      (setq option (getkword "\nJunction [FromRoads/Outline/Rebuild/Clear/Tee/Cross/Roundabout/TurnLane/Diverge/Merge/RampClear] <Cross>: "))
+      (cond
+        ((equal option "FromRoads") (srj:tee-new))
+        ((equal option "Outline") (sr:feature "FromRoads"))
+        ((member option '("Rebuild" "Clear")) (srj:tee-existing option))
+        ((member option '("Diverge" "Merge" "RampClear")) (srj:ramp-command option))
+        (T (sr:feature (if option option "Cross"))))))
   (princ)
 )
 
@@ -3541,6 +3999,8 @@ Could not save the corridor data on alignment "
          (princ "\nSelect an edge in Model Space.") nil)
         ((or (assoc "SR-CORRIDOR" application) (assoc "DROAD_APP" application) (assoc "SR-ROAD-STYLE" application) (assoc "SR-TRANSIT-ANCHOR" application))
          (princ "\nThe selected object is a source alignment. Select a boundary edge.") nil)
+        ((or (assoc "SR-TEE-JUNCTION" application) (and managed (srj:tee-record (handent (cdr (assoc 1005 managed))))))
+         (princ "\nUse Junction Layout > Rebuild or Clear for this junction.") nil)
         ((or (assoc "SR-RAMP" application)
               (srj:ramp-links (cdr (assoc 1005 managed))))
          (princ "\nUse Junction Layout > RampClear before trimming an edge linked to a ramp.") nil)
@@ -4821,7 +5281,7 @@ Could not save the corridor data on alignment "
 
 ;; A verified plan may contain no remaining paint after a complete trim.
 (defun sr:paintable-plan (axis model owner / span spans groups edges good invalid marker signature ranges edge pieces sr:trim-allowed)
-  (setq spans (sr:spans axis model)
+  (setq spans (srj:tee-spans axis model)
         groups (sr:span-inventory axis spans (sr:old-edges owner)))
   (if groups
     (foreach span spans
@@ -5140,7 +5600,7 @@ Could not save the corridor data on alignment "
 
 (defun srj:ramp-style (axis / owner model current spans)
   (setq owner (cdr (assoc 5 (entget axis))) model (sr:model axis) current (car (sr:style-owned owner)))
-  (if (and (sr:model-valid-p model) (srj:ramp-editable-p axis model)
+  (if (and (sr:model-valid-p model) (not (srj:tee-record axis)) (srj:ramp-editable-p axis model)
            (setq spans (sr:paintable-spans axis model owner)))
     (list axis spans owner (if current (sr:style-scheme current) "NoCenter") (sr:style-dimensions current)))
 )
