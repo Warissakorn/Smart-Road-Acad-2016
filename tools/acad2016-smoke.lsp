@@ -634,7 +634,7 @@
     (T
      (setq scale (sr:unit-scale)
            main (srsmoke:line -60.0 0.0 40.0 0.0 scale "SR-TEST-MAIN")
-           branch (srsmoke:line 0.0 0.0 12.0 42.0 scale "SR-TEST-BRANCH")
+           branch (srsmoke:line 0.0 0.015 12.0 42.0 scale "SR-TEST-BRANCH")
            first (sr:scale-default-profile '((("Lane" 3.0)) (("Lane" 4.0))))
            second (sr:scale-default-profile '((("Lane" 2.0)) (("Lane" 2.0)))))
      (if (and main branch
@@ -647,7 +647,7 @@
 )
 
 ;;; Reference fixture for an S-shaped Draw Lane connector.
-(defun c:SRSMOKELANE (/ scale first second section profile)
+(defun c:SRSMOKELANE (/ scale first second road section profile road-profile)
   (cond
     ((not (sr:ready-p)) nil)
     ((ssget "_X" '((410 . "Model")))
@@ -656,15 +656,18 @@
      (setq scale (sr:unit-scale)
            first (srsmoke:line 0.0 0.0 25.0 0.0 scale "SR-TEST-MAIN")
            second (srsmoke:line 45.0 8.0 75.0 8.0 scale "SR-TEST-BRANCH")
+           road (srsmoke:line 45.0 -10.0 75.0 -10.0 scale "SR-TEST-ROAD")
+           road-profile (sr:scale-default-profile '((("Lane" 3.5)) (("Lane" 3.5))))
            section (sr:lane-section (* 3.5 scale) '("NoCenter" nil))
            profile (car section))
-     (if (and first second
+     (if (and first second road
               (sr:build-road-batch (list first) nil profile "NoCenter" (sr:style-dimensions nil)
                 '("SR-LANE" (1000 . "Link")) nil)
               (sr:build-road-batch (list second) nil profile "NoCenter" (sr:style-dimensions nil)
-                '("SR-LANE" (1000 . "Link")) nil))
+                '("SR-LANE" (1000 . "Link")) nil)
+              (sr:quick-build (list road) road-profile "WhiteDash" (sr:style-dimensions nil)))
        (progn
          (vl-cmdf "_.ZOOM" "_Extents")
-         (princ "\nFixture ready. Connect the end of the first link to the start of the second.")))))
+         (princ "\nFixture ready. Connect the first link to the second or pick a travel lane on SR-TEST-ROAD.")))))
   (princ)
 )

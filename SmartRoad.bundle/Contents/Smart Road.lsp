@@ -2723,40 +2723,57 @@
           (max 0 (if (equal parameter vertex 1e-9) (1- vertex) vertex))))))
 )
 
-(defun srj:tee-station (main point / station tolerance)
-  (setq station (sr:station-at-wcs main point) tolerance (sr:tol 1e-6))
-  (if (and station (> station tolerance) (< station (- (sr:length main) tolerance))
-           (equal point (vlax-curve-getPointAtDist main station) tolerance))
+(defun srj:tee-station (main point / station projected)
+  (if (and (setq station (sr:station-at-wcs main point))
+           (> station (sr:tol 1e-6)) (< station (- (sr:length main) (sr:tol 1e-6)))
+           (setq projected (vlax-curve-getPointAtDist main station))
+           (equal (caddr point) (caddr projected) (sr:tol 1e-6))
+           (<= (distance point projected) (max (sr:tol 1e-6) (sr:default 'centerline-tolerance))))
     station)
 )
 
-;; A site contains the junction point, its three arms, the main station,
-;; and a flag indicating that the branch attaches at its starting station.
-(defun srj:tee-site (main branch / c d at-start at-end origin station main-span branch-span
-                                  main-profile branch-profile arms a b target)
+;; The branch station at the junction can be outside the source by the
+;; configured tolerance. Project along the real terminal segment so that
+;; the generated mouth remains perpendicular to the original branch.
+(defun srj:tee-site (main branch / c d at-start at-end origin station main-span branch-span main-profile
+                                  branch-profile branch-end branch-length branch-station arms a b target junction)
   (setq c (vlax-curve-getStartPoint branch) d (vlax-curve-getEndPoint branch)
-        at-start (srj:tee-station main c) at-end (srj:tee-station main d))
+        at-start (srj:tee-station main c) at-end (srj:tee-station main d)
+        branch-length (sr:length branch))
   (if (and (or at-start at-end) (not (and at-start at-end)))
     (progn
       (setq station (if at-start at-start at-end)
-            origin (vlax-curve-getPointAtDist main station)
+            branch-end (if at-start c d)
             main-span (sr:span-at-station (sr:spans main (sr:model main)) station)
             branch-span (sr:span-at-station (sr:spans branch (sr:model branch))
-                          (if at-start 0.0 (sr:length branch))))
+                          (if at-start 0.0 branch-length)))
       (if (and (srj:tee-asphalt-span-p main-span) (srj:tee-asphalt-span-p branch-span))
         (progn
           (setq main-profile (caddr main-span) branch-profile (caddr branch-span)
                 a (vlax-curve-getPointAtDist main (max (car main-span) (srj:tee-next-station main station nil)))
                 b (vlax-curve-getPointAtDist main (min (cadr main-span) (srj:tee-next-station main station T)))
-                target (if at-start
-                         (min (cadr branch-span) (srj:tee-next-station branch 0.0 T))
-                         (max (car branch-span) (srj:tee-next-station branch (sr:length branch) nil)))
-                arms (list (srj:tee-arm 'end origin b (sr:side-width main-profile 0) (sr:side-width main-profile 1))
-                           (srj:tee-arm 'start origin a (sr:side-width main-profile 1) (sr:side-width main-profile 0))
-                           (srj:tee-arm 'branch origin (vlax-curve-getPointAtDist branch target)
-                             (sr:side-width branch-profile (if at-start 0 1))
-                             (sr:side-width branch-profile (if at-start 1 0)))))
-          (if (vl-every '(lambda (arm) arm) arms) (list origin arms station at-start))))))
+                target (vlax-curve-getPointAtDist branch
+                         (if at-start
+                           (min (cadr branch-span) (srj:tee-next-station branch 0.0 T))
+                           (max (car branch-span) (srj:tee-next-station branch branch-length nil))))
+                junction (srj:intersection a b branch-end target))
+          (if (and junction
+                   (<= (distance junction branch-end) (max (sr:tol 1e-6) (sr:default 'centerline-tolerance)))
+                   (setq station (srj:tee-station main junction))
+                   (equal junction (vlax-curve-getPointAtDist main station) (sr:tol 1e-6))
+                   (< (+ (distance a junction) (distance junction b)) (+ (distance a b) (sr:tol 1e-6)))
+                   (setq origin junction))
+            (progn
+              (setq branch-station (srj:dot (mapcar '- origin branch-end)
+                                     (droad:unit-vec (mapcar '- target branch-end)))
+                    branch-station (if at-start branch-station (- branch-length branch-station))
+                    arms (list (srj:tee-arm 'end origin b (sr:side-width main-profile 0) (sr:side-width main-profile 1))
+                               (srj:tee-arm 'start origin a (sr:side-width main-profile 1) (sr:side-width main-profile 0))
+                               (srj:tee-arm 'branch origin target
+                                 (sr:side-width branch-profile (if at-start 0 1))
+                                 (sr:side-width branch-profile (if at-start 1 0)))))
+              (if (vl-every '(lambda (arm) arm) arms)
+                (list origin arms station at-start branch-station))))))))
 )
 
 ;; Use one clipping routine for commits and later paint operations.
@@ -2766,11 +2783,12 @@
   pieces
 )
 
-(defun srj:tee-ranges (site branch plan / station mouths length)
-  (setq station (caddr site) mouths (caddr plan) length (sr:length branch))
-  (list (list (- station (cadr mouths)) (+ station (car mouths)))
-        (if (cadddr site) (list 0.0 (caddr mouths))
-          (list (- length (caddr mouths)) length)))
+(defun srj:tee-ranges (site branch plan / station mouths length mouth branch-range)
+  (setq station (caddr site) mouths (caddr plan) length (sr:length branch)
+        mouth (if (cadddr site) (+ (nth 4 site) (caddr mouths)) (- (nth 4 site) (caddr mouths)))
+        branch-range (if (cadddr site) (list 0.0 mouth) (list mouth length)))
+  (if (< (sr:tol 1e-6) mouth (- length (sr:tol 1e-6)))
+    (list (list (- station (cadr mouths)) (+ station (car mouths))) branch-range))
 )
 
 (defun srj:tee-tag (main branch ranges settings)
@@ -2922,7 +2940,7 @@
     (setq previous path))
 )
 
-(defun srj:tee-edit (main branch site settings existing / *error* choice plan)
+(defun srj:tee-edit (main branch site settings existing / *error* choice plan ranges)
   (defun *error* (message)
     (redraw)
     (if (and message (not (wcmatch (strcase message) "*CANCEL*,*QUIT*,*BREAK*")))
@@ -2930,7 +2948,7 @@
     (princ))
   (while (and settings (setq settings (srj:tee-dialog settings)))
     (setq plan (srj:tee-plan (car site) (cadr site) settings))
-    (if plan
+    (if (and plan (setq ranges (srj:tee-ranges site branch plan)))
       (progn
         (srj:tee-preview plan)
         (initget "Build Edit Cancel")
@@ -2942,7 +2960,7 @@
         (if (null choice) (setq choice "Edit"))))
     (redraw)
     (if (equal choice "Build")
-      (srj:tee-commit main branch (srj:tee-ranges site branch plan) plan settings existing))
+      (srj:tee-commit main branch ranges plan settings existing))
     (if (not (equal choice "Edit")) (setq settings nil)))
 )
 
@@ -3003,7 +3021,7 @@
            ((vl-some '(lambda (axis) (and axis (not (sr:model-valid-p (sr:model axis)))))
                      (list main branch))
             (princ "\nRepair the surviving corridor data before updating this junction."))
-           ((equal mode "Clear")
+           ((equal (strcase mode) "CLEAR")
             (initget "Clear Cancel")
             (if (equal "Clear" (getkword "\nRestore available corridors [Clear/Cancel] <Cancel>: "))
               (progn
@@ -3025,12 +3043,12 @@
     ((not (sr:ready-p)) nil)
     ((/= 0 (logand 2 (getvar "UNDOCTL"))) (princ "\nEnable UNDO (All) first."))
     (T
-      (initget "FromRoads Outline Rebuild Clear Tee Cross Roundabout TurnLane Diverge Merge RampClear")
+      (initget "FromRoads Outline Rebuild CLear Tee Cross Roundabout TurnLane Diverge Merge RampClear")
       (setq option (getkword "\nJunction [FromRoads/Outline/Rebuild/Clear/Tee/Cross/Roundabout/TurnLane/Diverge/Merge/RampClear] <Cross>: "))
       (cond
         ((equal option "FromRoads") (srj:tee-new))
         ((equal option "Outline") (sr:feature "FromRoads"))
-        ((member option '("Rebuild" "Clear")) (srj:tee-existing option))
+        ((and option (member (strcase option) '("REBUILD" "CLEAR"))) (srj:tee-existing option))
         ((member option '("Diverge" "Merge" "RampClear")) (srj:ramp-command option))
         (T (sr:feature (if option option "Cross"))))))
   (princ)
@@ -4004,38 +4022,42 @@ Could not save the corridor data on alignment "
       (reverse points)))
 )
 
-(defun srj:pick-edge (prompt / hit entity data type application managed points segment)
-  (if (setq hit (entsel prompt))
-    (progn
-      (setq entity (car hit)
-            data (entget entity '("*"))
-            type (cdr (assoc 0 data))
-            application (cdr (assoc -3 data))
-            managed (cdr (assoc "SR-CORRIDOR-EDGE" application)))
-      (cond
-        ((not (equal (cdr (assoc 410 data)) "Model"))
-         (princ "\nSelect an edge in Model Space.") nil)
-        ((or (assoc "SR-CORRIDOR" application) (assoc "DROAD_APP" application) (assoc "SR-ROAD-STYLE" application) (assoc "SR-TRANSIT-ANCHOR" application))
-         (princ "\nThe selected object is a source alignment. Select a boundary edge.") nil)
-        ((or (assoc "SR-TEE-JUNCTION" application) (and managed (srj:tee-record (handent (cdr (assoc 1005 managed))))))
-         (princ "\nUse Junction Layout > Rebuild or Clear for this junction.") nil)
-        ((or (assoc "SR-RAMP" application)
-              (srj:ramp-links (cdr (assoc 1005 managed))))
-         (princ "\nUse Junction Layout > RampClear before trimming an edge linked to a ramp.") nil)
-        ((not (sr:writable-p entity))
-         (princ "\nUnlock this road-edge layer before connecting.") nil)
-        ((and (equal type "ARC") (droad:planar-center-p entity))
-         (list entity data nil (vlax-curve-getClosestPointTo entity (trans (cadr hit) 1 0))
-               managed))
-        ((and (or (equal type "LINE")
-                  (and (equal type "LWPOLYLINE") (srj:straight-poly-p data)))
-              (droad:planar-center-p entity)
-              (setq points (srj:points data))
-              (setq segment (srj:closest-segment points (trans (cadr hit) 1 0))))
-         (list entity data points segment managed))
-        (T
-         (princ "\nUse a horizontal LINE, ARC or open straight zero-width lightweight polyline.")
-         nil))))
+(defun srj:edge-at-hit (hit / entity data type application managed points segment)
+  (setq entity (car hit)
+        data (entget entity '("*"))
+        type (cdr (assoc 0 data))
+        application (cdr (assoc -3 data))
+        managed (cdr (assoc "SR-CORRIDOR-EDGE" application)))
+  (cond
+    ((not (equal (cdr (assoc 410 data)) "Model"))
+     (princ "\nSelect an edge in Model Space.") nil)
+    ((or (assoc "SR-CORRIDOR" application) (assoc "DROAD_APP" application) (assoc "SR-ROAD-STYLE" application) (assoc "SR-TRANSIT-ANCHOR" application))
+     (princ "\nThe selected object is a source alignment. Select a boundary edge.") nil)
+    ((or (assoc "SR-TEE-JUNCTION" application) (and managed (srj:tee-record (handent (cdr (assoc 1005 managed))))))
+     (princ "\nUse Junction Layout > Rebuild or Clear for this junction.") nil)
+    ((or (assoc "SR-RAMP" application)
+          (srj:ramp-links (cdr (assoc 1005 managed))))
+     (princ "\nUse Junction Layout > RampClear before trimming an edge linked to a ramp.") nil)
+    ((not (sr:writable-p entity))
+     (princ "\nUnlock this road-edge layer before connecting.") nil)
+    ((and (equal type "ARC") (droad:planar-center-p entity))
+     (list entity data nil (vlax-curve-getClosestPointTo entity (trans (cadr hit) 1 0))
+           managed))
+    ((and (or (equal type "LINE")
+              (and (equal type "LWPOLYLINE") (srj:straight-poly-p data)))
+          (droad:planar-center-p entity)
+          (setq points (srj:points data))
+          (setq segment (srj:closest-segment points (trans (cadr hit) 1 0))))
+     (list entity data points segment managed))
+    (T
+     (princ "\nUse a horizontal LINE, ARC or open straight zero-width lightweight polyline.")
+     nil))
+)
+
+(defun srj:pick-edge (prompt / hit edge)
+  (while (and (not edge) (setq hit (entsel prompt)))
+    (setq edge (srj:edge-at-hit hit)))
+  edge
 )
 
 (defun srj:side (points segment corner / index first second pick ray station side length)
@@ -6456,22 +6478,64 @@ Could not save the corridor data on alignment "
         (* 2.0 (cadar left)))))
 )
 
-(defun sr:lane-pick (prompt / hit axis station)
-  (if (setq hit (entsel prompt))
+;; An attachment is (axis station side band-index). Side -1 denotes a
+;; standalone Draw Lane centerline; old connectors omit side and band-index.
+(defun sr:lane-attachment-section (attachment / axis model span bands band index offset)
+  (setq axis (car attachment) index (cadddr attachment))
+  (cond
+    ((or (null (caddr attachment)) (= -1 (caddr attachment)))
+     (if (setq band (sr:lane-link-width axis))
+       (list band 0.0)))
+    ((and (sr:model-valid-p (setq model (sr:model axis)))
+          (setq span (sr:span-at-station (srj:tee-spans axis model) (cadr attachment)))
+          (setq bands (nth (caddr attachment) (sr:profile-at-station span (cadr attachment))))
+          (setq band (nth index bands)) (equal "Lane" (car band)))
+     (setq offset (* 0.5 (cadr band)))
+     (repeat index
+       (setq offset (+ offset (cadar bands)) bands (cdr bands)))
+     (list (cadr band) (if (= 0 (caddr attachment)) offset (- offset)))))
+)
+
+(defun sr:lane-nearest (axis station pick / model span profile side bands index offset band center gap best attachment)
+  (if (and (sr:model-valid-p (setq model (sr:model axis)))
+           (setq span (sr:span-at-station (srj:tee-spans axis model) station)))
+    (progn
+      (setq profile (sr:profile-at-station span station))
+      (foreach side '(0 1)
+        (setq bands (nth side profile) offset 0.0 index 0)
+        (foreach band bands
+          (if (equal "Lane" (car band))
+            (progn
+              (setq center (+ offset (* 0.5 (cadr band)))
+                    gap (distance pick (sr:offset-at axis station (if (= 0 side) center (- center)))))
+              (if (or (null best) (< gap best))
+                (setq best gap attachment (list axis station side index)))))
+          (setq offset (+ offset (cadr band)) index (1+ index))))))
+  attachment
+)
+
+(defun sr:lane-pick (prompt / hit axis station attachment)
+  (while (and (not attachment) (setq hit (entsel prompt)))
     (if (and (setq axis (sr:corridor-source (car hit)))
-             (sr:lane-link-width axis)
+             (sr:model-valid-p (sr:model axis))
+             (not (equal "Connector" (cdr (assoc 1000 (sr:lane-data axis)))))
              (droad:planar-center-p axis)
              (not (vlax-curve-isClosed axis))
              (setq station (sr:station-at-pick axis (cadr hit))))
-      (list axis station)
-      (princ "\nPick an open Draw Lane link with a constant centered lane section.")))
+      (setq attachment
+        (if (sr:lane-link-width axis)
+          (list axis station -1 -1)
+          (sr:lane-nearest axis station (trans (cadr hit) 1 0)))))
+    (if (not attachment)
+      (princ "\nSelect a Draw Lane link or click on a Lane band of an open Smart Road corridor.")))
+  attachment
 )
 
 ;; At a vertex, use the arriving segment on the source and the departing
 ;; segment on the destination. Both vectors point in increasing station order.
-(defun sr:lane-frame (attachment source / axis station length parameter endpoint derivative)
+(defun sr:lane-frame (attachment source / axis station length parameter endpoint derivative section)
   (setq axis (car attachment) station (cadr attachment) length (sr:length axis))
-  (if (<= 0.0 station length)
+  (if (and (<= 0.0 station length) (setq section (sr:lane-attachment-section attachment)))
     (progn
       (setq parameter (vlax-curve-getParamAtDist axis station)
             endpoint (vlax-curve-getEndParam axis)
@@ -6482,7 +6546,7 @@ Could not save the corridor data on alignment "
                         (T (min endpoint (+ parameter 1e-8))))
             derivative (vlax-curve-getFirstDeriv axis parameter))
       (if (and derivative (> (srj:dot derivative derivative) 1e-20))
-        (list (vlax-curve-getPointAtDist axis station) (droad:unit-vec derivative)))))
+        (list (sr:offset-at axis station (cadr section)) (droad:unit-vec derivative)))))
 )
 
 (defun sr:lane-handle-length (direction chord distance)
@@ -6537,23 +6601,37 @@ Could not save the corridor data on alignment "
       (if valid (reverse draft))))
 )
 
-(defun sr:lane-connector-tag (from to)
-  (list "SR-LANE" '(1000 . "Connector")
-        (cons 1005 (cdr (assoc 5 (entget (car from)))))
-        (cons 1005 (cdr (assoc 5 (entget (car to)))))
-        (cons 1040 (float (cadr from))) (cons 1040 (float (cadr to))))
+(defun sr:lane-side-and-band (attachment)
+  (if (cddr attachment) (cddr attachment) '(-1 -1))
 )
 
-(defun sr:lane-duplicate-p (tag replaced / selection index entity data found handles stations)
-  (setq handles (srj:ramp-values 1005 tag) stations (sr:extent tag))
-  (if (setq selection (ssget "_X" '((410 . "Model") (-3 ("SR-LANE")))))
+(defun sr:lane-connector-tag (from to)
+  (append (list "SR-LANE" '(1000 . "Connector")
+                (cons 1005 (cdr (assoc 5 (entget (car from)))))
+                (cons 1005 (cdr (assoc 5 (entget (car to)))))
+                (cons 1040 (float (cadr from))) (cons 1040 (float (cadr to))))
+          (mapcar '(lambda (value) (cons 1070 value))
+                  (append (sr:lane-side-and-band from) (sr:lane-side-and-band to))))
+)
+
+(defun sr:lane-tag-bands (data / bands)
+  (setq bands (srj:ramp-values 1070 data))
+  (if (= 4 (length bands)) bands '(-1 -1 -1 -1))
+)
+
+(defun sr:lane-duplicate-p (tag replaced / selection index entity data found handles stations bands)
+  (setq handles (srj:ramp-values 1005 (cdr tag))
+        stations (sr:extent (cdr tag)) bands (sr:lane-tag-bands (cdr tag)))
+  (if (and (tblsearch "APPID" "SR-LANE")
+           (setq selection (ssget "_X" '((410 . "Model") (-3 ("SR-LANE"))))))
     (progn
       (setq index 0.0)
       (while (and (not found) (< index (sslength selection)))
         (setq entity (ssname selection index) index (1+ index) data (sr:lane-data entity))
         (if (and (not (eq replaced entity)) (equal "Connector" (cdr (assoc 1000 data)))
                  (equal handles (srj:ramp-values 1005 data))
-                 (equal stations (sr:extent data) (sr:tol 1e-6)))
+                 (equal stations (sr:extent data) (sr:tol 1e-6))
+                 (equal bands (sr:lane-tag-bands data)))
           (setq found T)))))
   found
 )
@@ -6568,10 +6646,11 @@ Could not save the corridor data on alignment "
   (cond
     ((eq (car from) (car to))
      (princ "\nChoose two different lane links."))
-    ((not (and (setq width (sr:lane-link-width (car from)))
-               (setq target-width (sr:lane-link-width (car to)))
-               (equal width target-width (sr:tol 1e-6))))
-     (princ "\nChoose two centered lane links of the same width."))
+    ((not (and (setq width (car (sr:lane-attachment-section from)))
+               (setq target-width (car (sr:lane-attachment-section to)))))
+     (princ "\nThe selected lane no longer exists at an attachment station. Select the lanes again."))
+    ((not (equal width target-width (sr:tol 1e-6)))
+     (princ "\nThe selected lanes have different widths. Choose two Lane bands of the same width."))
     ((not (and (setq entry (sr:lane-frame from T)) (setq departure (sr:lane-frame to nil))
                (setq draft (sr:lane-connector-draft entry departure))))
      (princ "\nCould not form a tangent connector. Use separated attachments on the same level and check both link directions."))
@@ -6599,18 +6678,20 @@ Could not save the corridor data on alignment "
   (redraw)
 )
 
-(defun sr:lane-rebuild (/ axis owner data handles stations from to)
+(defun sr:lane-rebuild (/ axis owner data handles stations bands from to)
   (if (and (setq axis (sr:pick-corridor)) (equal "Connector" (cdr (assoc 1000 (setq data (sr:lane-data axis))))))
     (progn
       (setq owner (cdr (assoc 5 (entget axis)))
-            handles (srj:ramp-values 1005 data) stations (sr:extent data)
+            handles (srj:ramp-values 1005 data) stations (sr:extent data) bands (sr:lane-tag-bands data)
             from (if (car handles) (handent (car handles)))
             to (if (cadr handles) (handent (cadr handles))))
       (cond
         ((or (srj:tee-record axis) (srj:ramp-links owner) (sr:transit-owned owner))
          (princ "\nClear the junction, ramp or transit attachments before replacing this connector."))
         ((and from to (= 2 (length stations)))
-         (sr:lane-connector-build (list from (car stations)) (list to (cadr stations)) axis))
+         (sr:lane-connector-build
+           (list from (car stations) (car bands) (cadr bands))
+           (list to (cadr stations) (caddr bands) (cadddr bands)) axis))
         (T (princ "\nThe original lane links are unavailable."))))
     (princ "\nSelect a Draw Lane connector."))
 )
